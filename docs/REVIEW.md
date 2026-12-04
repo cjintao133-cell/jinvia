@@ -68,7 +68,7 @@ RET
 ## 四、如实声明的局限（非 bug，是现状）
 
 - **MCU / 裸机**：同构是**设计目标**，尚未在真实 MCU 上验证；现存可移植性证据为 aarch64 交叉编译（ARM64 Linux，非 Cortex-M 裸机）。运行时用到少量 libc，"零依赖"指零**第三方**依赖。
-- **执行模型**：受限 C 子集 → 整数 JCB 字节码（无指针/结构体），**不兼容 WASM**，不能跑任意 Python/JS。
+- **执行模型**：受限 C 子集 → JCB 字节码（支持 `int`/`char`、指针、有界数组、字符串字面量；不支持结构体/动态分配/float），**不兼容 WASM**，不能跑任意 Python/JS。
 - **并发**：单个 `JinviaRuntime` 同一时刻只执行一个调用（非并发/可重入），需并发请用多实例。
 - **覆盖率**：core 约 80.7%（仍在提升）。
 - **性能**：~270 MIPS 为解释器**微基准**（纯算术循环），真实能力含 host 调用/内存操作会明显更低。
@@ -77,6 +77,6 @@ RET
 
 ## 五、验证状态
 
-- `make test`（`test-c.sh`）：**C-GATE GREEN** —— 17 套件 ×（normal + ASan+UBSan + Valgrind）
+- `make test`（`test-c.sh`）：**C-GATE GREEN** —— 18 套件 ×（normal + ASan+UBSan + Valgrind）
   + CLI 集成（thermostat / evil 拒绝 / **sneaky 越权拒绝** / cc e2e / mcp e2e）+ sandbox-showdown 7/7 + Fuzz 250000×4，全绿。
 - 以上修复均已合入 `main` 并带回归断言，防止回退。

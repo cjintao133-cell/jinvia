@@ -18,8 +18,10 @@ static const char *err_name(int rc) {
         case J_ERR_EOF: return "数据截断"; case J_ERR_MAGIC: return "坏魔数"; case J_ERR_VERSION: return "坏版本";
         case J_ERR_SECTION: return "区段越界"; case J_ERR_LIMIT: return "超出实现上限"; case J_ERR_OOM: return "内存不足";
         case J_ERR_FMT: return "格式/校验失败"; case J_ERR_VM: return "运行错误(越界/预算/除零)";
-        case JINVIA_ERR_NEEDS: return "宿主未授权的本事(默认拒绝)"; case JINVIA_ERR_HOSTIDX: return "HOST 索引越界";
+        case J_ERR_TIMEOUT: return "墙钟预算耗尽"; case J_ERR_HOSTBUDGET: return "宿主调用配额耗尽";
+        case JINVIA_ERR_NEEDS: return "宿主未授权的本事(默认拒绝)"; case JINVIA_ERR_HOSTIDX: return "HOST 索引超出 needs";
         case JINVIA_ERR_NOLOAD: return "未加载"; case JINVIA_ERR_NULL: return "空参数";
+        case JINVIA_ERR_GRANT: return "授权表含未注册宿主";
         default: return "未知错误";
     }
 }
@@ -63,17 +65,22 @@ int main(int argc, char **argv) {
         return j_mcp_serve(dir, stdin, stdout);
     }
     if (argc >= 2 && strcmp(argv[1], "cc") == 0) {
-        if (argc < 4) { fprintf(stderr, "用法: jinvia cc <in.c> <out.jcbasm>\n"); return 2; }
+        int ai = 2; const char *entry = NULL;
+        if (ai < argc && strcmp(argv[ai], "--entry") == 0) {
+            if (ai + 1 >= argc) { fprintf(stderr, "用法: jinvia cc [--entry NAME] <in.c> <out.jcbasm>\n"); return 2; }
+            entry = argv[ai + 1]; ai += 2;
+        }
+        if (argc < ai + 2) { fprintf(stderr, "用法: jinvia cc [--entry NAME] <in.c> <out.jcbasm>\n"); return 2; }
         static char csrc[1 << 20]; size_t clen;
-        if (read_file(argv[2], (unsigned char*)csrc, sizeof(csrc)-1, &clen) != 0) { fprintf(stderr, "读不到: %s\n", argv[2]); return 1; }
+        if (read_file(argv[ai], (unsigned char*)csrc, sizeof(csrc)-1, &clen) != 0) { fprintf(stderr, "读不到: %s\n", argv[ai]); return 1; }
         csrc[clen] = '\0';
         char *asmtxt = NULL, *cerr = NULL;
-        int crc = j_cc_compile(csrc, &asmtxt, &cerr);
+        int crc = entry ? j_cc_compile_tool(csrc, entry, &asmtxt, &cerr) : j_cc_compile(csrc, &asmtxt, &cerr);
         if (crc != 0) { fprintf(stderr, "编译失败: %s\n", cerr ? cerr : "?"); free(cerr); return 1; }
         free(cerr);
-        FILE *cf = fopen(argv[3], "wb"); if (!cf) { free(asmtxt); fprintf(stderr, "写不了: %s\n", argv[3]); return 1; }
+        FILE *cf = fopen(argv[ai + 1], "wb"); if (!cf) { free(asmtxt); fprintf(stderr, "写不了: %s\n", argv[ai + 1]); return 1; }
         fwrite(asmtxt, 1, strlen(asmtxt), cf); fclose(cf); free(asmtxt);
-        printf("已编译 C 子集 %s -> %s\n", argv[2], argv[3]); return 0;
+        printf("已编译 C 子集 %s -> %s\n", argv[ai], argv[ai + 1]); return 0;
     }
     if (argc < 3 || strcmp(argv[1], "run") != 0) {
         fprintf(stderr, "用法:\n  jinvia run [--trace] <能力目录>\n  jinvia asm <in.jcbasm> <out.jcb>\n  jinvia dis <file.jcb>\n  jinvia cc <in.c> <out.jcbasm>\n  jinvia mcp <工具目录>\n");
@@ -101,6 +108,7 @@ int main(int argc, char **argv) {
     jinvia_register_host(rt, "open:door", h_open_door, NULL);
     jinvia_set_limits(rt, 10000000ULL, 4096, 256);
     jinvia_set_time_budget(rt, 2000);
+    jinvia_set_host_budget(rt, 1000000ULL);
 
     int rc = jinvia_load(rt, ctext, jbuf, jl);
     if (rc != JINVIA_OK) {

@@ -21,7 +21,7 @@ static int mnemonic(const char *mn, int *has_op){
         {"I64_TO_F64",OP_I64_TO_F64,0},{"F64_TO_I64",OP_F64_TO_I64,0},
         {"F32_ADD",OP_F32_ADD,0},{"F32_SUB",OP_F32_SUB,0},{"F32_MUL",OP_F32_MUL,0},{"F32_DIV",OP_F32_DIV,0},
         {"F32_TO_F64",OP_F32_TO_F64,0},{"F64_TO_F32",OP_F64_TO_F32,0},{"I64_TO_F32",OP_I64_TO_F32,0},{"F32_TO_I64",OP_F32_TO_I64,0},
-        {"RET",OP_RET,0},{"HALT",OP_HALT,0},
+        {"RET",OP_RET,0},{"HALT",OP_HALT,0},{"TRAP",OP_TRAP,0},
         {"MEM_LOAD",OP_MEM_LOAD,0},{"MEM_STORE",OP_MEM_STORE,0},{"MEM_LOAD8",OP_MEM_LOAD8,0},{"MEM_STORE8",OP_MEM_STORE8,0},{"MEM_SIZE",OP_MEM_SIZE,0},
         {"MEM_LOAD32",OP_MEM_LOAD32,0},{"MEM_STORE32",OP_MEM_STORE32,0},{"MEM_FILL",OP_MEM_FILL,0},{"MEM_COPY",OP_MEM_COPY,0},
         {"PUSH_C",OP_PUSH_C,1},{"LGET",OP_LGET,1},{"LSET",OP_LSET,1},
@@ -43,12 +43,28 @@ static void put_u32(uint8_t **p, uint32_t v){ (*p)[0]=(uint8_t)(v&0xff);(*p)[1]=
 static void put_u64(uint8_t **p, uint64_t v){ for(int i=0;i<8;i++) (*p)[i]=(uint8_t)((v>>(8*i))&0xff); *p+=8; }
 static void put_u16(uint8_t **p, uint16_t v){ (*p)[0]=(uint8_t)(v&0xff);(*p)[1]=(uint8_t)((v>>8)&0xff); *p+=2; }
 
+/* 把一字节写到线性内存的 off 处；空洞补 0。用于 .data 指令。 */
+static int data_put(uint8_t **d, uint32_t *n, uint32_t *cap, uint32_t off, uint8_t b){
+    if(off >= J_MAX_DATA) return -1;
+    if(off + 1 > *cap){
+        uint32_t nc=*cap?*cap:256; while(nc<off+1){ if(nc>J_MAX_DATA/2){nc=J_MAX_DATA;break;} nc*=2; }
+        if(nc<off+1) return -1;
+        uint8_t *t=(uint8_t*)realloc(*d,nc); if(!t) return -1;
+        *d=t; *cap=nc;
+    }
+    if(off > *n) memset(*d + *n, 0, off - *n);
+    (*d)[off]=b;
+    if(off + 1 > *n) *n=off + 1;
+    return 0;
+}
+
 int j_asm(const char *text, uint8_t **out_buf, size_t *out_len){
     if(!text||!out_buf||!out_len) return J_ERR_FMT;
     *out_buf=NULL; *out_len=0;
 
     int64_t *consts=NULL; uint32_t nconsts=0, ccap=0;
     uint32_t mem_pages=0;
+    uint8_t *data=NULL; uint32_t dlen=0, dcap=0;
     int64_t *globals=NULL; uint32_t nglobals=0, gcap=0;
     AFunc *funcs=NULL; uint32_t nfuncs=0, fcap=0;
     size_t tlen=strlen(text);
@@ -87,6 +103,23 @@ int j_asm(const char *text, uint8_t **out_buf, size_t *out_len){
             char *v=trim(ln+7); unsigned long pg=strtoul(v,NULL,10);
             if(pg>J_MAX_MEM_PAGES){ rc=J_ERR_LIMIT; goto done; }
             mem_pages=(uint32_t)pg;
+        } else if(strncmp(ln,".data",5)==0){
+            /* .data <offset> <hex bytes...>：把若干字节写入线性内存指定偏移。
+             * 空洞补 0；C 前端用它放字符串字面量。 */
+            char *v=trim(ln+5); char *end=NULL;
+            unsigned long off=strtoul(v,&end,10);
+            if(end==v){ rc=J_ERR_FMT; goto done; }
+            if(off>=J_MAX_DATA){ rc=J_ERR_LIMIT; goto done; }
+            v=end;
+            while(*v){
+                while(*v && isspace((unsigned char)*v)) v++;
+                if(!*v) break;
+                if(!isxdigit((unsigned char)v[0]) || !isxdigit((unsigned char)v[1])){ rc=J_ERR_FMT; goto done; }
+                int hi = (v[0]>='0'&&v[0]<='9')?v[0]-'0':(tolower((unsigned char)v[0])-'a'+10);
+                int lo = (v[1]>='0'&&v[1]<='9')?v[1]-'0':(tolower((unsigned char)v[1])-'a'+10);
+                if(data_put(&data,&dlen,&dcap,(uint32_t)off,(uint8_t)((hi<<4)|lo))){ rc=J_ERR_LIMIT; goto done; }
+                off++; v+=2;
+            }
         } else if(strncmp(ln,".function",9)==0){
             char np[32]={0},nl[32]={0},nm[J_MAX_NAME]={0};
             sscanf(ln+9,"%31s %31s %127s",np,nl,nm);
@@ -139,9 +172,11 @@ int j_asm(const char *text, uint8_t **out_buf, size_t *out_len){
         size_t funcs_plen=4; for(uint32_t f=0;f<nfuncs;f++){ funcs_plen+=12; for(uint32_t i=0;i<funcs[f].n;i++) funcs_plen += (size_t)(1 + (has_operand(funcs[f].ins[i].op)?4:0)); }
         uint32_t ne=0; for(uint32_t f=0;f<nfuncs;f++) if(funcs[f].export_name[0] && strcmp(funcs[f].export_name,"-")!=0) ne++;
         size_t exp_plen=4; for(uint32_t f=0;f<nfuncs;f++) if(funcs[f].export_name[0] && strcmp(funcs[f].export_name,"-")!=0) exp_plen += 2+strlen(funcs[f].export_name)+4;
+        if(dlen > (size_t)mem_pages * J_PAGE){ rc=J_ERR_LIMIT; goto done; }
         size_t memsec = mem_pages ? (1+4+4) : 0;
+        size_t datasec = dlen ? (1+4+(size_t)dlen) : 0;
         size_t globsec = nglobals ? (1+4+4+8*(size_t)nglobals) : 0;
-        size_t total=4 + (1+4+4+nconsts*8) + (1+4+funcs_plen) + (1+4+exp_plen) + memsec + globsec;
+        size_t total=4 + (1+4+4+nconsts*8) + (1+4+funcs_plen) + (1+4+exp_plen) + memsec + datasec + globsec;
         uint8_t *buf=malloc(total); if(!buf){rc=J_ERR_OOM;goto done;}
         uint8_t *p=buf;
         *p++='J';*p++='C';*p++='B';*p++=0x01;
@@ -164,11 +199,12 @@ int j_asm(const char *text, uint8_t **out_buf, size_t *out_len){
             memcpy(p,funcs[f].export_name,nl); p+=nl; put_u32(&p,f);
         }
         if(mem_pages){ *p++=3; put_u32(&p,4); put_u32(&p,mem_pages); }
+        if(dlen){ *p++=5; put_u32(&p,dlen); memcpy(p,data,dlen); p+=dlen; }
         if(nglobals){ *p++=4; put_u32(&p,(uint32_t)(4+8*nglobals)); put_u32(&p,nglobals); for(uint32_t i=0;i<nglobals;i++) put_u64(&p,(uint64_t)globals[i]); }
         *out_buf=buf; *out_len=(size_t)(p-buf);
     }
 done:
-    free(work); free(consts); free(globals);
+    free(work); free(consts); free(globals); free(data);
     for(uint32_t f=0; f<nfuncs; f++){ free(funcs[f].ins); free(funcs[f].labels); free(funcs[f].label_idx); }
     free(funcs);
     if(rc!=J_OK){ *out_buf=NULL; *out_len=0; }

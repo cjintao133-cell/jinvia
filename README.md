@@ -70,7 +70,7 @@ Jinvia 补的是同一块地板里**最底下那一层**：
 - **MCU / 裸机是同构设计目标，尚未在真实 MCU 上验证**：目前的可移植性验证为 aarch64 交叉编译（ARM64 Linux），**不是 Cortex-M 裸机**。运行时依赖少量 libc（malloc/memmove 等）；"零依赖"指零**第三方**依赖，不是无 libc。
 - **单实例、串行**：一个 `JinviaRuntime` 同一时刻只执行一个调用（非并发/可重入）；需要并发请使用多个实例。
 - **时间/步数预算**：单次调用同时受步数上限与**墙钟时间预算**（CLI/MCP 默认 2 秒）约束，超限强制中止，避免慢工具卡死宿主。
-- **执行模型**：受限 C 子集编译为 JCB **整数字节码**（无指针/结构体），**不兼容 WASM**，不能跑任意 Python/JS。
+- **执行模型**：受限 C 子集编译为 JCB 字节码（支持 `int`/`char`、指针、有界数组、字符串字面量；不支持结构体/动态分配/float），**不兼容 WASM**，不能跑任意 Python/JS。
 - **性能数字**：270 MIPS 为解释器微基准（纯算术循环），真实能力含 host 调用与内存操作会明显更低。
 
 ## 快速开始
@@ -129,9 +129,14 @@ entry: main.jcb
 ```bash
 ./jinvia cc  fib.c  fib.jcbasm      # C 子集 -> 汇编文本（可读、可审计）
 ./jinvia asm fib.jcbasm fib.jcb     # 汇编 -> 字节码
+./jinvia cc --entry kv_get kv_get.c kv_get.jcbasm   # 工具入口（允许参数）
 ```
 
-支持：`int` 全局/局部变量、函数（参数/返回值/递归）、`+ - * / %`、比较、`&& || !`、`if/else`、`while`、`return`，以及 `extern int host(int);` 映射到宿主能力。见 `examples/cc/`（`bash examples/cc/build.sh` 一键全编）：
+支持：`int` / `char`、全局/局部变量、函数（参数/返回值/递归）、`+ - * / %`、比较、`&& || !`、`if/else`、`while`、`return`、`int`/`char` 指针、有界数组（`int a[10]` / `char b[64]`，下标越界运行期 `TRAP`）、字符串字面量、`&`/`*`/`a[i]`，以及 `extern int host(int);` 映射到宿主能力。局部数组是静态存储，含局部数组且可递归到自身的函数会被编译期拒绝（避免重入覆盖）。
+
+MCP 工具的字符串参数按 `(ptr,len)` 两个槽传入；对应的 C 入口写成 `int tool(char *s, int n)`（另有 `int`/`bool` 参数各占一槽）。`string` 参数从静态区之后注入，不会覆盖字符串字面量。
+
+见 `examples/cc/`（`bash examples/cc/build.sh` 一键全编）与 `examples/` 下的 C 工具（`bash examples/build-c-tools.sh`）：
 
 | 程序 | C 源码 | 结果 |
 |---|---|---|
@@ -140,6 +145,9 @@ entry: main.jcb
 | 数素数 | `<100` 的素数个数 | 25 |
 | 考拉兹 | `27` 到 1 的步数 | 111 |
 | 传感器翻倍 | `read_temp(0)*2`（申请 `read:temp`） | 68 |
+| 字符串长度 | `strlen_c(char *s,int n)` | 5（`"hello"`） |
+| 字符计数 | `count_char(char *s,int n,int ch)` | 3（`"banana"`, `'a'`） |
+| KV 取值 | `kv_get(char *data,int dn,char *key,int kn)` | 42（`"a=1;b=42"`, `"b"`） |
 
 ## 当库嵌入（把它装进你自己的程序）
 
@@ -218,7 +226,7 @@ Jinvia 自带一个**纯 C、零依赖的最小 MCP stdio 服务器**：把任�
 ## JCB 字节码（自己的，不是 WASM）
 
 固定宽度小端、~23 条 i64 栈机指令，解析器几十行纯 C 就能写。详见 [`SPEC_JCB.md`](SPEC_JCB.md)。
-指令集：`PUSH_C/LGET/LSET/DUP/DROP/ADD/SUB/MUL/DIV/MOD/EQ/LT/GT/LE/GE/AND/OR/XOR/SHL/SHR/NOT/SWAP/OVER/JMP/JZ/JNZ/CALL/RET/HOST/HALT` + 线性内存 `MEM_LOAD/MEM_STORE/MEM_LOAD8/MEM_STORE8/MEM_LOAD32/MEM_STORE32/MEM_FILL/MEM_COPY/MEM_SIZE`（每次访问做边界检查）+ 全局变量 `G_GET/G_SET` + 浮点 `F64_ADD/SUB/MUL/DIV/NEG/ABS/CMP`、`I64_TO_F64/F64_TO_I64`、`F32_*`（f64/f32，转换饱和不 UB）。
+指令集：`PUSH_C/LGET/LSET/DUP/DROP/ADD/SUB/MUL/DIV/MOD/EQ/LT/GT/LE/GE/AND/OR/XOR/SHL/SHR/NOT/SWAP/OVER/JMP/JZ/JNZ/CALL/RET/HOST/TRAP/HALT` + 线性内存 `MEM_LOAD/MEM_STORE/MEM_LOAD8/MEM_STORE8/MEM_LOAD32/MEM_STORE32/MEM_FILL/MEM_COPY/MEM_SIZE`（每次访问做边界检查）+ 全局变量 `G_GET/G_SET` + 浮点 `F64_ADD/SUB/MUL/DIV/NEG/ABS/CMP`、`I64_TO_F64/F64_TO_I64`、`F32_*`（f64/f32，转换饱和不 UB）。
 
 ### 为什么不用 WASM？
 
@@ -226,9 +234,9 @@ WASM 生态最大，但对这个项目是负担：完整实现 WASM 规范面太
 
 ## 现状（诚实版）
 
-- ✅ **测试**：17 套单测（每套 normal + ASan/UBSan + Valgrind，含 C 子集编译器与 MCP 服务器各 3 连测试）、自定义多策略 fuzz（千万级样本）、
+- ✅ **测试**：18 套单测（每套 normal + ASan/UBSan + Valgrind，含 C 子集编译器与 MCP 服务器各 3 连测试）、自定义多策略 fuzz（千万级样本）、
   libFuzzer 覆盖率引导（解析器 + 汇编器两路），CLI 端到端。四道门全绿。
-- ✅ **已修的 4 个真安全洞**：重复区段内存泄漏、`INT64_MIN/-1` 触发 SIGFPE 崩进程、`nparams` 无上限致栈越界、内存越界检查的 `addr+8` 无符号溢出（负地址可绕过 → 越界读）。
+- ✅ **已修的 9 个真安全洞**：重复区段内存泄漏、`INT64_MIN/-1` 触发 SIGFPE 崩进程、`nparams` 无上限致栈越界、内存越界检查的 `addr+8` 无符号溢出（负地址可绕过 → 越界读）；以及 0.2.0 修的 5 个：MCP JSON 无深度/行长/节点数上限、能力按注册位置绑定（越权）、时间预算用 CPU 时钟（宿主阻塞时失效）、加载无预算且 `entry` 可路径穿越、工具重名冒名与宿主调用无配额。均有回归测试（`tests/test_security.c`）。
 - ✅ **源级可移植**：字符符号性矩阵（x86 有符号 / ARM 无符号）双过、`-Wcast-align=strict` / `-Wshadow` 全干净。
 - ✅ **覆盖率**：核心运行时（VM/加载/校验/汇编，即执行不可信字节码的那层）**80.7%**（CI 硬门禁 ≥80%）；全树含 C 编译器与 MCP JSON 层 **75.5%**。
 - ⚠️ **真机跨架构未验证**：ARM / 32 位“实际跑通”需在有交叉工具链 + QEMU 的机器上跑 `portability.sh` 第 3 步。
@@ -242,7 +250,8 @@ include/jinvia/   cap.h(能力声明) jcb.h(字节码+VM)
 src/              cap / jcb_read / jcb_decode / jcb_vm / jcb_asm / jcb_cc(C编译器) / main
 tests/            单测(6) + fuzz_jcb + fuzz_libfuzzer + fuzz_asm
 examples/         thermostat-guard / sum-1-to-10 / sensor-double / door-guard / evil
-                  + cc/（C 源码示例） + sandbox-showdown/（7 个恶意能力对抗）
+                  + cc/（C 源码示例）+ strlen_c / count_char / kv_get（C 工具）
+                  + sandbox-showdown/（7 个恶意能力对抗）
 SPEC.md          能力包格式   SPEC_JCB.md  字节码格式
 test-c.sh        四道门总闸   portability.sh  可移植性检查   fuzz-soak.sh  长测
 ```

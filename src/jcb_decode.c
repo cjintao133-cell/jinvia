@@ -19,7 +19,7 @@ static int is_known_noarg(uint8_t op) {
         case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR: case OP_NOT:
         case OP_SWAP: case OP_OVER:
         case OP_EQ: case OP_LT: case OP_GT: case OP_LE: case OP_GE:
-        case OP_RET: case OP_HALT:
+        case OP_RET: case OP_HALT: case OP_TRAP:
         case OP_MEM_LOAD: case OP_MEM_STORE: case OP_MEM_LOAD8: case OP_MEM_STORE8: case OP_MEM_SIZE:
         case OP_MEM_LOAD32: case OP_MEM_STORE32: case OP_MEM_FILL: case OP_MEM_COPY: return 1;
         case OP_F64_ADD: case OP_F64_SUB: case OP_F64_MUL: case OP_F64_DIV:

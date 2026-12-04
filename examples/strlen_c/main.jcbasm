@@ -1,0 +1,37 @@
+.const 0
+.const 1
+.memory 1
+.function 2 1 strlen_c
+PUSH_C 0
+LSET 2
+L0:
+LGET 2
+LGET 1
+LT
+JZ L2
+LGET 2
+LGET 0
+ADD
+MEM_LOAD8
+PUSH_C 0
+EQ
+PUSH_C 0
+EQ
+JZ L2
+PUSH_C 1
+JMP L3
+L2:
+PUSH_C 0
+L3:
+JZ L1
+LGET 2
+PUSH_C 1
+ADD
+LSET 2
+JMP L0
+L1:
+LGET 2
+RET
+PUSH_C 0
+RET
+.end

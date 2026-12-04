@@ -4,8 +4,8 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 INC="-Iinclude"; FLAGS="-O2 -Wall -Wextra -Werror -std=c11"
-SRCS="src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_cc.c"
-TESTS="src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c"
+SRCS="src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jcb_cc.c"
+TESTS="src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c"
 mkdir -p build/port; fail=0
 
 echo "== 1) 字符符号性矩阵 (x86 char 有符号 / ARM 常无符号) =="

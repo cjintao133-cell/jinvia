@@ -44,6 +44,7 @@ static Eff eff_of(const JModule *m, const JInstr *in) {
         }
         case OP_RET: e.min=1; e.net=0; e.term=3; break;
         case OP_HALT: e.min=0; e.net=0; e.term=3; break;
+        case OP_TRAP: e.min=0; e.net=0; e.term=3; break;
         default: e.min=0; e.net=0; break;
     }
     return e;

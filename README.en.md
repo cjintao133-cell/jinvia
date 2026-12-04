@@ -58,7 +58,7 @@ Jinvia pours the **bottom layer of that same floor**:
 - **MCU / bare-metal is a design goal, not yet validated on real hardware.** Portability is currently verified via aarch64 cross-compile (ARM64 Linux), **not Cortex-M bare metal**. The runtime uses a little libc (malloc/memmove etc.); "zero dependency" means zero **third-party** deps, not libc-free.
 - **Single-instance, serial.** One `JinviaRuntime` executes one call at a time (not concurrent / re-entrant); use multiple instances for concurrency.
 - **Budgets.** Each call is bounded by a step limit and a **wall-clock time budget** (default 2 s in CLI/MCP); an over-budget call is aborted so a slow tool cannot hang the host.
-- **Execution model.** A restricted C subset compiled to integer JCB **bytecode** (no pointers/structs); **not WASM-compatible**; cannot run arbitrary Python/JS.
+- **Execution model.** A restricted C subset compiled to JCB bytecode (supports `int`/`char`, pointers, bounded arrays, string literals; no structs/dynamic allocation/float); **not WASM-compatible**; cannot run arbitrary Python/JS.
 - **Performance.** ~270 MIPS is an interpreter micro-benchmark (pure arithmetic loop); real capabilities with host calls and memory operations are notably lower.
 
 ## Quick start
@@ -103,9 +103,12 @@ Assembly is for engine tests, not for authors. Authors get a **C-subset compiler
 ```bash
 ./jinvia cc  fib.c  fib.jcbasm      # C subset -> readable, auditable assembly text
 ./jinvia asm fib.jcbasm fib.jcb     # assemble -> bytecode
+./jinvia cc --entry kv_get kv_get.c kv_get.jcbasm   # tool entry (may take params)
 ```
 
-Supports: `int` globals/locals, functions (params/return/recursion), `+ - * / %`, comparisons, `&& || !`, `if/else`, `while`, `return`, and `extern int host(int);` mapped to host capabilities. See `examples/cc/` (`bash examples/cc/build.sh` builds all). Not yet: arrays, pointers, float.
+Supports: `int`/`char`, globals/locals, functions (params/return/recursion), `+ - * / %`, comparisons, `&& || !`, `if/else`, `while`, `return`, `int*`/`char*` pointers, bounded arrays (`int a[10]` / `char b[64]`; out-of-range index traps), string literals, `&`/`*`/`a[i]`, and `extern int host(int);` mapped to host capabilities. Local arrays are statically allocated; a function with a local array that can recurse into itself is rejected at compile time. Not yet: structs, dynamic allocation, float.
+
+MCP string arguments arrive as two slots `(ptr,len)`, so write the entry as `int tool(char *s, int n)` (`int`/`bool` take one slot each). Strings are injected after the module's static area, so literals are never overwritten. See `examples/cc/` and the C tools `examples/strlen_c`, `examples/count_char`, `examples/kv_get` (`bash examples/build-c-tools.sh`).
 
 ## Embed as a library
 
@@ -181,12 +184,12 @@ The WASM spec surface is huge to implement correctly; one person can't easily ma
 
 ## Status (honest)
 
-- ✅ **Tests**: 17 suites (each normal + ASan/UBSan + Valgrind, incl. 3-mode C-compiler and MCP suites), multi-million-sample custom fuzzing + libFuzzer, mutation tests. CI on gcc/clang, x86-32, and aarch64 via QEMU.
+- ✅ **Tests**: 18 suites (each normal + ASan/UBSan + Valgrind, incl. 3-mode C-compiler and MCP suites), multi-million-sample custom fuzzing + libFuzzer, mutation tests. CI on gcc/clang, x86-32, and aarch64 via QEMU.
 - ✅ **4 real bugs found by fuzzing and fixed**: duplicate-section leak, `INT64_MIN/-1` SIGFPE, unbounded `nparams` stack overflow, `addr+8` unsigned-overflow OOB read.
 - ✅ **Source-level portability**: char signedness matrix, `-Wcast-align=strict` / `-Wshadow` clean.
 - ✅ **Ships a minimal MCP stdio server** (tools/list + tools/call, default-deny).
 - ✅ **Coverage**: core runtime (VM/loader/verifier/assembler — the layer that executes untrusted bytecode) **80.7%** (CI gate ≥80%); whole tree incl. C compiler + MCP JSON layer **75.5%**.
-- ⚠️ **No external security audit**; C subset has no arrays/pointers/float yet; MCP is stdio-only (no HTTP/resources/prompts yet).
+- ⚠️ **No external security audit**; C subset has no structs/dynamic allocation/float yet; MCP is stdio-only (no HTTP/resources/prompts yet).
 
 ## Directory
 

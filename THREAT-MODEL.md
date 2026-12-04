@@ -18,8 +18,13 @@ bytecode can only ever call capabilities the host explicitly declared and grante
 1. **Memory safety escape**: bytecode reading/writing outside its own linear memory or host memory.
 2. **Sandbox escape**: invoking a host capability that was not declared/registered (default-deny must hold),
    or otherwise reaching host syscalls/files/network that were not explicitly granted.
-3. **Resource exhaustion** beyond configured budgets: instruction/step budget, stack depth, frame count.
+3. **Resource exhaustion** beyond configured budgets: instruction/step budget, stack depth, frame count,
+   HOST-call quota, wall-clock time (checked across blocking host calls), module/DATA size, and MCP JSON
+   depth/line/node limits.
 4. **Host crashes** reachable from bytecode: SIGFPE / SIGSEGV / abort not converted to a clean denial.
+5. **Capability identity confusion**: duplicate tool names, NUL-containing JSON strings, or `HOST k`
+   resolving by registration position instead of the declared `needs[k]`. All three are rejected.
+6. **Path traversal through `capability.conf`**: `entry` must be a plain filename in the tool directory.
 
 ## Out of scope — Jinvia does NOT protect against (by design / host's job)
 - **Bugs in capabilities the host grants.** If you register a capability that opens files or sockets,
@@ -31,6 +36,11 @@ bytecode can only ever call capabilities the host explicitly declared and grante
 - **Correctness of the attacker's algorithm.** Jinvia contains execution; it does not judge intent.
 - **The restricted C subset compiler (`jinvia cc`).** Compiler correctness is a separate concern;
   the sandbox's guarantee is about the *bytecode it executes*, regardless of where it came from.
+  The compiler's array bounds checks are defense-in-depth: a hand-written `.jcb` can omit them, but
+  the VM still bounds-checks every linear-memory access by address.
+- **Object-level bounds for raw pointer arithmetic.** `char *p; p[i]` is checked against linear memory
+  limits, not against the originating object's length. Use fixed-size arrays (`a[i]`) when you want
+  object bounds; the compiler traps on those.
 
 ## Residual risk & recommended posture
 - Run Jinvia as **non-root**, with a **read-only** root filesystem, **all capabilities dropped**,

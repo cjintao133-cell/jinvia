@@ -72,15 +72,16 @@ static void sb_free(SB *b) { free(b->p); b->p = NULL; b->n = b->cap = 0; }
 
 /* ===================== 词法 ===================== */
 typedef enum {
-    T_EOF = 0, T_NUM, T_IDENT,
+    T_EOF = 0, T_NUM, T_IDENT, T_STRING,
     T_LPAREN, T_RPAREN, T_LBRACE, T_RBRACE, T_SEMI, T_COMMA,
+    T_LBRACKET, T_RBRACKET,
     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT,
     T_EQ, T_NE, T_LT, T_GT, T_LE, T_GE,
-    T_ANDAND, T_OROR, T_BANG, T_ASSIGN,
-    T_KW_INT, T_KW_IF, T_KW_ELSE, T_KW_WHILE, T_KW_RETURN, T_KW_EXTERN
+    T_ANDAND, T_OROR, T_BANG, T_ASSIGN, T_AMP,
+    T_KW_INT, T_KW_CHAR, T_KW_IF, T_KW_ELSE, T_KW_WHILE, T_KW_RETURN, T_KW_EXTERN
 } TokType;
 
-typedef struct { TokType t; int64_t num; char *name; size_t pos; } Tok;
+typedef struct { TokType t; int64_t num; char *name; char *str; size_t slen; size_t pos; } Tok;
 typedef struct { Tok *v; int n, cap; } TokVec;
 
 static int tv_push(TokVec *tv, Tok t) {
@@ -96,7 +97,7 @@ static int tv_push(TokVec *tv, Tok t) {
 
 static int keyword(const char *s, TokType *out) {
     static const struct { const char *w; TokType t; } K[] = {
-        {"int", T_KW_INT}, {"if", T_KW_IF}, {"else", T_KW_ELSE},
+        {"int", T_KW_INT}, {"char", T_KW_CHAR}, {"if", T_KW_IF}, {"else", T_KW_ELSE},
         {"while", T_KW_WHILE}, {"return", T_KW_RETURN}, {"extern", T_KW_EXTERN}
     };
     for (size_t i = 0; i < sizeof K / sizeof K[0]; i++)
@@ -132,6 +133,53 @@ static int lex_source(const char *src, Arena *a, TokVec *tv, char *err, size_t e
             if (tv_push(tv, tk)) { snprintf(err, errcap, "内存不足"); return -1; }
             continue;
         }
+        if (ch == '"') {
+            i++;   /* 跳过开引号 */
+            SB sb; memset(&sb, 0, sizeof sb);
+            int bad = 0;
+            while (src[i] && src[i] != '"') {
+                char c = src[i++];
+                if (c == '\\') {
+                    char e = src[i++];
+                    switch (e) {
+                        case 'n': c = '\n'; break;
+                        case 't': c = '\t'; break;
+                        case 'r': c = '\r'; break;
+                        case '0': c = '\0'; break;
+                        case '\\': c = '\\'; break;
+                        case '"': c = '"'; break;
+                        case 'x': {
+                            unsigned v = 0; int k = 0;
+                            while (k < 2 && isxdigit((unsigned char)src[i])) {
+                                char h = src[i++];
+                                v = v * 16u + (unsigned)(isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a' + 10));
+                                k++;
+                            }
+                            if (!k) { bad = 1; break; }
+                            c = (char)v;
+                            break;
+                        }
+                        default: bad = 1; break;
+                    }
+                    if (bad) break;
+                }
+                if (sb_putn(&sb, &c, 1)) { bad = 2; break; }
+            }
+            if (bad || src[i] != '"') {
+                sb_free(&sb);
+                snprintf(err, errcap, "字符串字面量未闭合或转义非法(位置 %llu)", (unsigned long long)tk.pos);
+                return -1;
+            }
+            i++;
+            char *sp = (char *)ar_alloc(a, sb.n + 1);
+            if (!sp) { sb_free(&sb); snprintf(err, errcap, "内存不足"); return -1; }
+            if (sb.n) memcpy(sp, sb.p, sb.n);
+            sp[sb.n] = '\0';
+            tk.t = T_STRING; tk.str = sp; tk.slen = sb.n;
+            sb_free(&sb);
+            if (tv_push(tv, tk)) { snprintf(err, errcap, "内存不足"); return -1; }
+            continue;
+        }
         if (isalpha((unsigned char)ch) || ch == '_') {
             size_t st = i;
             while (isalnum((unsigned char)src[i]) || src[i] == '_') i++;
@@ -158,6 +206,8 @@ static int lex_source(const char *src, Arena *a, TokVec *tv, char *err, size_t e
                 case ')': tk.t = T_RPAREN; break;
                 case '{': tk.t = T_LBRACE; break;
                 case '}': tk.t = T_RBRACE; break;
+                case '[': tk.t = T_LBRACKET; break;
+                case ']': tk.t = T_RBRACKET; break;
                 case ';': tk.t = T_SEMI; break;
                 case ',': tk.t = T_COMMA; break;
                 case '+': tk.t = T_PLUS; break;
@@ -169,6 +219,7 @@ static int lex_source(const char *src, Arena *a, TokVec *tv, char *err, size_t e
                 case '>': tk.t = T_GT; break;
                 case '!': tk.t = T_BANG; break;
                 case '=': tk.t = T_ASSIGN; break;
+                case '&': tk.t = T_AMP; break;
                 default: snprintf(err, errcap, "无法识别的字符 '%c'(位置 %llu)", ch, (unsigned long long)i); return -1;
             }
             i++;
@@ -181,12 +232,21 @@ static int lex_source(const char *src, Arena *a, TokVec *tv, char *err, size_t e
 }
 
 /* ===================== AST ===================== */
-typedef enum { E_NUM, E_VAR, E_BIN, E_UN, E_CALL } EK;
+/* 类型只有四类：int / char / int* / char*。数组由元素类型 + 长度表示，
+ * 存储在线性内存里，按下标访问时做边界检查。 */
+typedef enum { TY_INT, TY_CHAR, TY_PINT, TY_PCHAR } Ty;
+static int ty_is_ptr(Ty t) { return t == TY_PINT || t == TY_PCHAR; }
+static int ty_elem_size(Ty t) { return (t == TY_CHAR || t == TY_PCHAR) ? 1 : 8; }
+static Ty ty_deref(Ty t) { return (t == TY_PINT) ? TY_INT : (t == TY_PCHAR) ? TY_CHAR : TY_INT; }
+static Ty ty_ptr_to(Ty t) { return (t == TY_CHAR) ? TY_PCHAR : TY_PINT; }
+
+typedef enum { E_NUM, E_VAR, E_BIN, E_UN, E_CALL, E_STR, E_ADDR, E_DEREF, E_INDEX } EK;
 typedef struct Expr Expr;
 struct Expr {
     EK k;
     int64_t num;
     char *name;
+    char *str; size_t slen;
     TokType op;          /* 二元/一元运算符 */
     Expr *a, *b;
     Expr **args; int nargs;
@@ -197,14 +257,18 @@ typedef struct Stmt Stmt;
 struct Stmt {
     SK k;
     char *name;
+    Ty ty;              /* 声明/赋值的类型 */
+    int is_array, arr_len;
     Expr *e;       /* 赋值右值 / 返回表达式 / 表达式语句 / 条件 */
+    Expr *lhs;     /* 赋值左值（变量/解引用/下标） */
     Expr *cond;
     Stmt *then, *els;
     Stmt **list; int n;
 };
 
-typedef struct { char *name; char **params; int nparams; Stmt *body; } Func;
-typedef struct { char *name; int64_t init; } Global;
+typedef struct { char *name; Ty ty; } Param;
+typedef struct { char *name; Ty ret; Param *params; int nparams; Stmt *body; } Func;
+typedef struct { char *name; Ty ty; int is_array, arr_len; int64_t init; uint32_t base; } Global;
 typedef struct { char *name; } Extern;
 
 typedef struct {
@@ -235,6 +299,10 @@ static Stmt *parse_stmt(P *p);
 static Expr *parse_primary(P *p) {
     TokType tt = pk(p);
     if (tt == T_NUM) { Expr *e = mk(p, E_NUM); if (!e) return NULL; e->num = cur(p)->num; adv(p); return e; }
+    if (tt == T_STRING) {
+        Expr *e = mk(p, E_STR); if (!e) return NULL;
+        e->str = cur(p)->str; e->slen = cur(p)->slen; adv(p); return e;
+    }
     if (tt == T_IDENT) {
         char *name = cur(p)->name; adv(p);
         if (pk(p) == T_LPAREN) {
@@ -259,12 +327,31 @@ static Expr *parse_primary(P *p) {
     p_err(p, "表达式中出现意外的记号(位置 %llu)", (unsigned long long)cur(p)->pos);
     return NULL;
 }
+static Expr *parse_postfix(P *p) {
+    Expr *e = parse_primary(p); if (!e) return NULL;
+    while (pk(p) == T_LBRACKET) {
+        adv(p);
+        Expr *idx = parse_expr(p); if (!idx) return NULL;
+        if (pk(p) != T_RBRACKET) { p_err(p, "下标缺少 ']'"); return NULL; }
+        adv(p);
+        Expr *n = mk(p, E_INDEX); if (!n) return NULL; n->a = e; n->b = idx; e = n;
+    }
+    return e;
+}
 static Expr *parse_unary(P *p) {
     if (pk(p) == T_MINUS || pk(p) == T_BANG) {
         TokType op = pk(p); adv(p);
         Expr *e = mk(p, E_UN); if (!e) return NULL; e->op = op; e->a = parse_unary(p); if (!e->a) return NULL; return e;
     }
-    return parse_primary(p);
+    if (pk(p) == T_STAR) {
+        adv(p);
+        Expr *e = mk(p, E_DEREF); if (!e) return NULL; e->a = parse_unary(p); if (!e->a) return NULL; return e;
+    }
+    if (pk(p) == T_AMP) {
+        adv(p);
+        Expr *e = mk(p, E_ADDR); if (!e) return NULL; e->a = parse_unary(p); if (!e->a) return NULL; return e;
+    }
+    return parse_postfix(p);
 }
 static Expr *parse_mul(P *p) {
     Expr *l = parse_unary(p); if (!l) return NULL;
@@ -315,6 +402,16 @@ static Expr *parse_expr(P *p) {
     return l;
 }
 
+static int parse_type(P *p, Ty *out) {
+    Ty t;
+    if (pk(p) == T_KW_INT) { t = TY_INT; adv(p); }
+    else if (pk(p) == T_KW_CHAR) { t = TY_CHAR; adv(p); }
+    else { p_err(p, "期望类型 int 或 char(位置 %llu)", (unsigned long long)cur(p)->pos); return 0; }
+    if (pk(p) == T_STAR) { adv(p); t = ty_ptr_to(t); }
+    *out = t;
+    return 1;
+}
+
 static Stmt *parse_block(P *p) {
     if (pk(p) != T_LBRACE) { p_err(p, "期望 '{'"); return NULL; }
     adv(p);
@@ -333,11 +430,24 @@ static Stmt *parse_stmt(P *p) {
     TokType tt = pk(p);
     if (tt == T_LBRACE) return parse_block(p);
     if (tt == T_SEMI) { adv(p); return mks(p, S_EMPTY); }
-    if (tt == T_KW_INT) {
-        adv(p);
+    if (tt == T_KW_INT || tt == T_KW_CHAR) {
+        Ty ty; if (!parse_type(p, &ty)) return NULL;
         if (pk(p) != T_IDENT) { p_err(p, "变量声明缺少名字"); return NULL; }
-        Stmt *s = mks(p, S_DECL); if (!s) return NULL; s->name = cur(p)->name; adv(p);
-        if (pk(p) == T_ASSIGN) { adv(p); s->e = parse_expr(p); if (!s->e) return NULL; }
+        Stmt *s = mks(p, S_DECL); if (!s) return NULL; s->name = cur(p)->name; s->ty = ty; adv(p);
+        if (pk(p) == T_LBRACKET) {
+            adv(p);
+            if (pk(p) != T_NUM || cur(p)->num <= 0) { p_err(p, "数组长度必须是正整数常量"); return NULL; }
+            int64_t len = cur(p)->num; adv(p);
+            if (pk(p) != T_RBRACKET) { p_err(p, "数组声明缺少 ']'"); return NULL; }
+            adv(p);
+            if (len > J_MAX_DATA) { p_err(p, "数组过大"); return NULL; }
+            s->is_array = 1; s->arr_len = (int)len;
+            if (pk(p) != T_SEMI) { p_err(p, "数组声明暂不支持初始化，需以 ';' 结束"); return NULL; }
+            adv(p); return s;
+        }
+        if (ty_is_ptr(ty) && pk(p) == T_ASSIGN) {
+            adv(p); s->e = parse_expr(p); if (!s->e) return NULL;
+        } else if (pk(p) == T_ASSIGN) { adv(p); s->e = parse_expr(p); if (!s->e) return NULL; }
         if (pk(p) != T_SEMI) { p_err(p, "声明缺少 ';'"); return NULL; }
         adv(p); return s;
     }
@@ -372,11 +482,11 @@ static Stmt *parse_stmt(P *p) {
     /* 表达式语句 或 赋值语句 */
     Expr *e = parse_expr(p); if (!e) return NULL;
     if (pk(p) == T_ASSIGN) {
-        if (e->k != E_VAR) { p_err(p, "赋值左边必须是变量"); return NULL; }
+        if (e->k != E_VAR && e->k != E_DEREF && e->k != E_INDEX) { p_err(p, "赋值左边必须是变量、解引用或下标"); return NULL; }
         adv(p); Expr *rhs = parse_expr(p); if (!rhs) return NULL;
         if (pk(p) != T_SEMI) { p_err(p, "赋值缺 ';'"); return NULL; }
         adv(p);
-        Stmt *s = mks(p, S_ASSIGN); if (!s) return NULL; s->name = e->name; s->e = rhs; return s;
+        Stmt *s = mks(p, S_ASSIGN); if (!s) return NULL; s->lhs = e; s->name = (e->k == E_VAR) ? e->name : NULL; s->e = rhs; return s;
     }
     if (pk(p) != T_SEMI) { p_err(p, "语句缺 ';'"); return NULL; }
     adv(p);
@@ -435,17 +545,16 @@ static int parse_externdef(P *p) {
     return push_ext(p, e);
 }
 
-static int parse_funcdef(P *p, char *name) {
-    /* 已经吃掉了 int 和 name，当前是 '(' */
+static int parse_funcdef(P *p, char *name, Ty ret) {
+    /* 已经吃掉了返回类型和 name，当前是 '(' */
     adv(p); /* ( */
-    char **params = NULL; int np = 0, pcap = 0;
+    Param *params = NULL; int np = 0, pcap = 0;
     if (pk(p) != T_RPAREN) {
         for (;;) {
-            if (pk(p) != T_KW_INT) { p_err(p, "参数缺 int"); return 0; }
-            adv(p);
+            Ty pt; if (!parse_type(p, &pt)) return 0;
             if (pk(p) != T_IDENT) { p_err(p, "参数缺名字"); return 0; }
-            if (np == pcap) { int nc = pcap ? pcap * 2 : 4; char **npa = (char **)ar_alloc(p->a, (size_t)nc * sizeof(char *)); if (!npa) { p_err(p, "内存不足"); return 0; } if (np) memcpy(npa, params, (size_t)np * sizeof(char *)); params = npa; pcap = nc; }
-            params[np++] = cur(p)->name; adv(p);
+            if (np == pcap) { int nc = pcap ? pcap * 2 : 4; Param *npa = (Param *)ar_alloc(p->a, (size_t)nc * sizeof(Param)); if (!npa) { p_err(p, "内存不足"); return 0; } if (np) memcpy(npa, params, (size_t)np * sizeof(Param)); params = npa; pcap = nc; }
+            params[np].name = cur(p)->name; params[np].ty = pt; np++; adv(p);
             if (pk(p) == T_COMMA) { adv(p); continue; }
             break;
         }
@@ -454,13 +563,14 @@ static int parse_funcdef(P *p, char *name) {
     adv(p);
     if (np > J_MAX_PARAMS) { p_err(p, "参数过多（最多 %d）", J_MAX_PARAMS); return 0; }
     Stmt *body = parse_block(p); if (!body) return 0;
-    Func f; f.name = name; f.params = params; f.nparams = np; f.body = body;
+    Func f; f.name = name; f.ret = ret; f.params = params; f.nparams = np; f.body = body;
     return push_func(p, f);
 }
 
-static int parse_globaldef(P *p, char *name) {
-    Global g; g.name = name; g.init = 0;
+static int parse_globaldef(P *p, char *name, Ty ty, int is_array, int arr_len) {
+    Global g; g.name = name; g.ty = ty; g.is_array = is_array; g.arr_len = arr_len; g.init = 0; g.base = 0;
     if (pk(p) == T_ASSIGN) {
+        if (is_array) { p_err(p, "数组暂不支持初始化"); return 0; }
         adv(p); Expr *e = parse_expr(p); if (!e) return 0;
         if (!const_eval(p, e, &g.init)) { p_err(p, "全局初值必须是常量表达式"); return 0; }
     }
@@ -473,19 +583,29 @@ static int parse_program(P *p) {
     while (pk(p) != T_EOF) {
         TokType tt = pk(p);
         if (tt == T_KW_EXTERN) { if (!parse_externdef(p)) return 0; }
-        else if (tt == T_KW_INT) {
-            adv(p);
-            if (pk(p) != T_IDENT) { p_err(p, "顶层 int 后缺名字"); return 0; }
+        else if (tt == T_KW_INT || tt == T_KW_CHAR) {
+            Ty ty; if (!parse_type(p, &ty)) return 0;
+            if (pk(p) != T_IDENT) { p_err(p, "顶层类型后缺名字"); return 0; }
             char *name = cur(p)->name; adv(p);
-            if (pk(p) == T_LPAREN) { if (!parse_funcdef(p, name)) return 0; }
-            else { if (!parse_globaldef(p, name)) return 0; }
-        } else { p_err(p, "顶层只允许 'int' 声明/函数定义 或 'extern' 原型"); return 0; }
+            if (pk(p) == T_LPAREN) { if (!parse_funcdef(p, name, ty)) return 0; }
+            else if (pk(p) == T_LBRACKET) {
+                adv(p);
+                if (pk(p) != T_NUM || cur(p)->num <= 0) { p_err(p, "数组长度必须是正整数常量"); return 0; }
+                int64_t len = cur(p)->num; adv(p);
+                if (pk(p) != T_RBRACKET) { p_err(p, "数组声明缺少 ']'"); return 0; }
+                adv(p);
+                if (len > J_MAX_DATA) { p_err(p, "数组过大"); return 0; }
+                if (!parse_globaldef(p, name, ty, 1, (int)len)) return 0;
+            }
+            else { if (!parse_globaldef(p, name, ty, 0, 0)) return 0; }
+        } else { p_err(p, "顶层只允许 'int'/'char' 声明或函数定义、'extern' 原型"); return 0; }
     }
     return 1;
 }
 
 /* ===================== 代码生成 ===================== */
-typedef struct { char *name; int slot; } LocVar;
+typedef struct { char *name; int slot; Ty ty; int is_array; int arr_len; uint32_t base; } LocVar;
+typedef struct { uint32_t off, len; const uint8_t *bytes; } DataRec;
 typedef struct {
     Arena *a;
     int64_t *cv; int ncv, ccap;          /* 常量池 */
@@ -497,6 +617,9 @@ typedef struct {
     int label;
     int err;
     char detail[160];
+    uint32_t mem_top;                    /* 线性内存静态区已用字节 */
+    int uses_mem;                        /* 用到指针/数组/字符串 -> 至少 1 页 */
+    DataRec *data; int ndata, dcap;
 } Ctx;
 
 static int const_idx(Ctx *c, int64_t v) {
@@ -504,16 +627,52 @@ static int const_idx(Ctx *c, int64_t v) {
     if (c->ncv == c->ccap) { int nc = c->ccap ? c->ccap * 2 : 16; int64_t *t = (int64_t *)realloc(c->cv, (size_t)nc * sizeof(int64_t)); if (!t) { c->err = 1; return -1; } c->cv = t; c->ccap = nc; }
     c->cv[c->ncv] = v; return c->ncv++;
 }
-static int add_local(Ctx *c, char *name, int slot) {
-    if (c->nlocs == c->loccap) { int nc = c->loccap ? c->loccap * 2 : 16; LocVar *t = (LocVar *)realloc(c->locs, (size_t)nc * sizeof(LocVar)); if (!t) { c->err = 1; return -1; } c->locs = t; c->loccap = nc; }
-    c->locs[c->nlocs].name = name; c->locs[c->nlocs].slot = slot; c->nlocs++; return 0;
+static int mem_alloc(Ctx *c, uint32_t n, uint32_t align, uint32_t *out) {
+    if (!n) n = 1;
+    if ((uint64_t)c->mem_top + n + align > J_MAX_DATA) { c->err = 1; return -1; }
+    uint32_t off = (c->mem_top + align - 1u) & ~(align - 1u);
+    if ((uint64_t)off + n > J_MAX_DATA) { c->err = 1; return -1; }
+    c->mem_top = off + n;
+    *out = off;
+    return 0;
 }
-static int find_local(Ctx *c, const char *name) {
-    for (int i = c->nlocs - 1; i >= 0; i--) if (strcmp(c->locs[i].name, name) == 0) return c->locs[i].slot;
-    return -1;
+static int add_data(Ctx *c, uint32_t off, const uint8_t *p, uint32_t n) {
+    if (c->ndata == c->dcap) {
+        int nc = c->dcap ? c->dcap * 2 : 8;
+        DataRec *t = (DataRec *)realloc(c->data, (size_t)nc * sizeof(DataRec));
+        if (!t) { c->err = 1; return -1; }
+        c->data = t; c->dcap = nc;
+    }
+    c->data[c->ndata].off = off; c->data[c->ndata].len = n; c->data[c->ndata].bytes = p;
+    c->ndata++;
+    return 0;
+}
+static int add_local(Ctx *c, char *name, int slot, Ty ty, int is_array, int arr_len, uint32_t base) {
+    if (c->nlocs == c->loccap) { int nc = c->loccap ? c->loccap * 2 : 16; LocVar *t = (LocVar *)realloc(c->locs, (size_t)nc * sizeof(LocVar)); if (!t) { c->err = 1; return -1; } c->locs = t; c->loccap = nc; }
+    LocVar *l = &c->locs[c->nlocs++];
+    l->name = name; l->slot = slot; l->ty = ty; l->is_array = is_array; l->arr_len = arr_len; l->base = base;
+    return 0;
+}
+static LocVar *find_loc(Ctx *c, const char *name) {
+    for (int i = c->nlocs - 1; i >= 0; i--) if (strcmp(c->locs[i].name, name) == 0) return &c->locs[i];
+    return NULL;
 }
 static int find_global(Ctx *c, const char *name) {
     for (int i = 0; i < c->nglobs; i++) if (strcmp(c->globs[i].name, name) == 0) return i;
+    return -1;
+}
+static Global *find_glob(Ctx *c, const char *name) {
+    int i = find_global(c, name);
+    return i < 0 ? NULL : &c->globs[i];
+}
+/* 标量全局在 .global 指令流里的序号（数组不占这个序） */
+static int glob_slot(Ctx *c, const char *name) {
+    int slot = 0;
+    for (int i = 0; i < c->nglobs; i++) {
+        if (c->globs[i].is_array) continue;
+        if (strcmp(c->globs[i].name, name) == 0) return slot;
+        slot++;
+    }
     return -1;
 }
 static int find_func(Ctx *c, const char *name) {
@@ -526,7 +685,90 @@ static int find_ext(Ctx *c, const char *name) {
 }
 
 static int cg_expr(Ctx *c, SB *o, Expr *e);
+static int cg_addr(Ctx *c, SB *o, Expr *e);
 static int cg_stmt(Ctx *c, SB *o, Stmt *s);
+
+/* 表达式在右值语境下的类型。数组变量退化为指向首元素的指针。 */
+static Ty expr_ty(Ctx *c, Expr *e) {
+    switch (e->k) {
+        case E_NUM: case E_BIN: case E_UN: case E_CALL: return TY_INT;
+        case E_STR: return TY_PCHAR;
+        case E_VAR: {
+            LocVar *l = find_loc(c, e->name);
+            if (l) return l->is_array ? ty_ptr_to(l->ty) : l->ty;
+            Global *g = find_glob(c, e->name);
+            if (g) return g->is_array ? ty_ptr_to(g->ty) : g->ty;
+            return TY_INT;
+        }
+        case E_INDEX: return ty_deref(expr_ty(c, e->a));
+        case E_DEREF: return ty_deref(expr_ty(c, e->a));
+        case E_ADDR: {
+            Expr *b = e->a;
+            if (b->k == E_VAR) {
+                LocVar *l = find_loc(c, b->name);
+                if (l && l->is_array) return ty_ptr_to(l->ty);
+                Global *g = find_glob(c, b->name);
+                if (g && g->is_array) return ty_ptr_to(g->ty);
+            }
+            return ty_ptr_to(expr_ty(c, b));
+        }
+    }
+    return TY_INT;
+}
+
+static int push_const(Ctx *c, SB *o, int64_t v) {
+    int k = const_idx(c, v); if (k < 0) return -1;
+    return sb_printf(o, "PUSH_C %d\n", k);
+}
+
+/* 下标边界检查：栈顶是 i，检查后仍保留 i。越界走 TRAP（确定性中止）。 */
+static int emit_bounds(Ctx *c, SB *o, int len) {
+    int l1 = c->label++, l2 = c->label++;
+    if (sb_puts(o, "DUP\n")) return -1;
+    if (push_const(c, o, 0)) return -1;
+    if (sb_puts(o, "LT\n")) return -1;
+    if (sb_printf(o, "JZ L%d\nTRAP\nL%d:\n", l1, l1)) return -1;
+    if (sb_puts(o, "DUP\n")) return -1;
+    if (push_const(c, o, len)) return -1;
+    if (sb_puts(o, "GE\n")) return -1;
+    return sb_printf(o, "JZ L%d\nTRAP\nL%d:\n", l2, l2);
+}
+
+/* 求左值地址，压入栈。支持数组变量、解引用、下标。 */
+static int cg_addr(Ctx *c, SB *o, Expr *e) {
+    if (c->err) return -1;
+    if (e->k == E_VAR) {
+        LocVar *l = find_loc(c, e->name);
+        if (l && l->is_array) return push_const(c, o, l->base);
+        Global *g = find_glob(c, e->name);
+        if (g && g->is_array) return push_const(c, o, g->base);
+        if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "只能取数组或内存对象的地址（'%s' 是寄存器变量）", e->name);
+        c->err = 1; return -1;
+    }
+    if (e->k == E_DEREF) return cg_expr(c, o, e->a);
+    if (e->k == E_INDEX) {
+        Expr *base = e->a, *idx = e->b;
+        Ty bt = expr_ty(c, base);
+        int esz = ty_elem_size(ty_deref(bt));
+        int alen = -1;
+        if (base->k == E_VAR) {
+            LocVar *l = find_loc(c, base->name);
+            if (l && l->is_array) alen = l->arr_len;
+            else { Global *g = find_glob(c, base->name); if (g && g->is_array) alen = g->arr_len; }
+        }
+        if (cg_expr(c, o, idx)) return -1;
+        if (alen >= 0 && emit_bounds(c, o, alen)) return -1;
+        if (esz != 1) {
+            if (push_const(c, o, esz)) return -1;
+            if (sb_puts(o, "MUL\n")) return -1;
+        }
+        if (cg_expr(c, o, base)) return -1;
+        return sb_puts(o, "ADD\n");
+    }
+    if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "表达式不可寻址");
+    c->err = 1;
+    return -1;
+}
 
 static const char *binop_str(TokType op) {
     switch (op) {
@@ -544,33 +786,69 @@ static const char *binop_str(TokType op) {
     }
 }
 
+static int cg_load_at(Ctx *c, SB *o, Ty t) {
+    (void)c;
+    return sb_puts(o, ty_elem_size(t) == 1 ? "MEM_LOAD8\n" : "MEM_LOAD\n");
+}
+static int cg_store_at(Ctx *c, SB *o, Ty t) {
+    (void)c;
+    return sb_puts(o, ty_elem_size(t) == 1 ? "MEM_STORE8\n" : "MEM_STORE\n");
+}
+/* char 标量存放在寄存器槽里，赋值时按无符号字节截断（与内存中的 char 一致）。 */
+static int cg_coerce(Ctx *c, SB *o, Ty t) {
+    if (t != TY_CHAR) return 0;
+    if (push_const(c, o, 255)) return -1;
+    return sb_puts(o, "AND\n");
+}
+
 static int cg_expr(Ctx *c, SB *o, Expr *e) {
     if (c->err) return -1;
     switch (e->k) {
-        case E_NUM: {
-            int k = const_idx(c, e->num); if (k < 0) return -1;
-            return sb_printf(o, "PUSH_C %d\n", k);
+        case E_NUM:
+            return push_const(c, o, e->num);
+        case E_STR: {
+            uint32_t off;
+            c->uses_mem = 1;
+            if (mem_alloc(c, (uint32_t)e->slen + 1u, 1, &off)) return -1;
+            if (add_data(c, off, (const uint8_t *)e->str, (uint32_t)e->slen + 1u)) return -1;
+            return push_const(c, o, (int64_t)off);
         }
         case E_VAR: {
-            int slot = find_local(c, e->name);
-            if (slot >= 0) return sb_printf(o, "LGET %d\n", slot);
-            int g = find_global(c, e->name);
-            if (g >= 0) return sb_printf(o, "G_GET %d\n", g);
+            LocVar *l = find_loc(c, e->name);
+            if (l) {
+                if (l->is_array) return push_const(c, o, l->base);
+                return sb_printf(o, "LGET %d\n", l->slot);
+            }
+            Global *g = find_glob(c, e->name);
+            if (g) {
+                if (g->is_array) return push_const(c, o, g->base);
+                return sb_printf(o, "G_GET %d\n", glob_slot(c, e->name));
+            }
             if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "未定义变量 '%s'", e->name);
             c->err = 1;
             return -1;
         }
+        case E_DEREF: {
+            Ty t = expr_ty(c, e);
+            if (cg_expr(c, o, e->a)) return -1;
+            return cg_load_at(c, o, t);
+        }
+        case E_INDEX: {
+            Ty t = expr_ty(c, e);
+            if (cg_addr(c, o, e)) return -1;
+            return cg_load_at(c, o, t);
+        }
+        case E_ADDR:
+            return cg_addr(c, o, e->a);
         case E_UN: {
             if (e->op == T_MINUS) {
-                int k0 = const_idx(c, 0); if (k0 < 0) return -1;
-                if (sb_printf(o, "PUSH_C %d\n", k0)) return -1;
+                if (push_const(c, o, 0)) return -1;
                 if (cg_expr(c, o, e->a)) return -1;
                 return sb_puts(o, "SUB\n");
             }
             /* !a  =>  (a == 0) */
             if (cg_expr(c, o, e->a)) return -1;
-            int k0 = const_idx(c, 0); if (k0 < 0) return -1;
-            if (sb_printf(o, "PUSH_C %d\n", k0)) return -1;
+            if (push_const(c, o, 0)) return -1;
             return sb_puts(o, "EQ\n");
         }
         case E_BIN: {
@@ -593,9 +871,8 @@ static int cg_expr(Ctx *c, SB *o, Expr *e) {
             if (e->op == T_NE) {
                 if (cg_expr(c, o, e->a)) return -1;
                 if (cg_expr(c, o, e->b)) return -1;
-                int k0 = const_idx(c, 0); if (k0 < 0) return -1;
                 if (sb_puts(o, "EQ\n")) return -1;
-                if (sb_printf(o, "PUSH_C %d\n", k0)) return -1;
+                if (push_const(c, o, 0)) return -1;
                 return sb_puts(o, "EQ\n");
             }
             const char *op = binop_str(e->op);
@@ -622,6 +899,29 @@ static int cg_expr(Ctx *c, SB *o, Expr *e) {
     return -1;
 }
 
+static int cg_assign(Ctx *c, SB *o, Expr *lhs, Expr *rhs) {
+    if (lhs->k == E_VAR) {
+        LocVar *l = find_loc(c, lhs->name);
+        Global *g = l ? NULL : find_glob(c, lhs->name);
+        if (l && l->is_array) { if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "不能给数组 '%s' 整体赋值", lhs->name); c->err = 1; return -1; }
+        if (!l && g && g->is_array) { if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "不能给数组 '%s' 整体赋值", lhs->name); c->err = 1; return -1; }
+        if (!l && !g) { if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "赋值给未定义变量 '%s'", lhs->name); c->err = 1; return -1; }
+        if (cg_expr(c, o, rhs)) return -1;
+        if (l) { if (cg_coerce(c, o, l->ty)) return -1; return sb_printf(o, "LSET %d\n", l->slot); }
+        if (g && cg_coerce(c, o, g->ty)) return -1;
+        return sb_printf(o, "G_SET %d\n", glob_slot(c, lhs->name));
+    }
+    if (lhs->k == E_DEREF || lhs->k == E_INDEX) {
+        Ty t = expr_ty(c, lhs);
+        if (cg_addr(c, o, lhs)) return -1;
+        if (cg_expr(c, o, rhs)) return -1;
+        return cg_store_at(c, o, t);
+    }
+    if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "赋值左边不可写");
+    c->err = 1;
+    return -1;
+}
+
 static int cg_stmt(Ctx *c, SB *o, Stmt *s) {
     if (c->err) return -1;
     switch (s->k) {
@@ -630,32 +930,33 @@ static int cg_stmt(Ctx *c, SB *o, Stmt *s) {
             for (int i = 0; i < s->n; i++) if (cg_stmt(c, o, s->list[i])) return -1;
             return 0;
         case S_DECL: {
+            if (s->is_array) {
+                uint32_t base;
+                uint32_t bytes = (uint32_t)s->arr_len * (uint32_t)ty_elem_size(s->ty);
+                c->uses_mem = 1;
+                if (mem_alloc(c, bytes, ty_elem_size(s->ty) == 8 ? 8u : 1u, &base)) { if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "线性内存不足（数组声明）"); return -1; }
+                return add_local(c, s->name, -1, s->ty, 1, s->arr_len, base);
+            }
             int slot = c->nextslot++;
-            if (slot >= J_MAX_LOCALS) { c->err = 1; return -1; }
-            if (add_local(c, s->name, slot)) return -1;
+            if (slot >= J_MAX_LOCALS) { if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "局部变量过多（上限 %d）", J_MAX_LOCALS); c->err = 1; return -1; }
+            if (add_local(c, s->name, slot, s->ty, 0, 0, 0)) return -1;
+            if (ty_is_ptr(s->ty)) c->uses_mem = 1;
             if (s->e) {
                 if (cg_expr(c, o, s->e)) return -1;
             } else {
-                int k0 = const_idx(c, 0); if (k0 < 0) return -1;
-                if (sb_printf(o, "PUSH_C %d\n", k0)) return -1;
+                if (push_const(c, o, 0)) return -1;
             }
+            if (cg_coerce(c, o, s->ty)) return -1;
             return sb_printf(o, "LSET %d\n", slot);
         }
-        case S_ASSIGN: {
-            if (cg_expr(c, o, s->e)) return -1;
-            int slot = find_local(c, s->name);
-            if (slot >= 0) return sb_printf(o, "LSET %d\n", slot);
-            int g = find_global(c, s->name);
-            if (g >= 0) return sb_printf(o, "G_SET %d\n", g);
-            if (!c->detail[0]) snprintf(c->detail, sizeof c->detail, "赋值给未定义变量 '%s'", s->name);
-            c->err = 1; return -1;
-        }
+        case S_ASSIGN:
+            return cg_assign(c, o, s->lhs, s->e);
         case S_EXPR:
             if (cg_expr(c, o, s->e)) return -1;
             return sb_puts(o, "DROP\n");
         case S_RETURN:
             if (s->e) { if (cg_expr(c, o, s->e)) return -1; }
-            else { int k0 = const_idx(c, 0); if (k0 < 0) return -1; if (sb_printf(o, "PUSH_C %d\n", k0)) return -1; }
+            else { if (push_const(c, o, 0)) return -1; }
             return sb_puts(o, "RET\n");
         case S_IF: {
             int le = c->label++, lend = c->label++;
@@ -682,23 +983,82 @@ static int cg_stmt(Ctx *c, SB *o, Stmt *s) {
 
 static int gen_function_body(Ctx *c, Func *f, SB *body, int *nlocals_out) {
     c->nlocs = 0; c->nextslot = f->nparams; c->nparams = f->nparams; c->err = 0; c->detail[0] = '\0';
-    for (int i = 0; i < f->nparams; i++) if (add_local(c, f->params[i], i)) return -1;
+    for (int i = 0; i < f->nparams; i++) {
+        if (ty_is_ptr(f->params[i].ty)) c->uses_mem = 1;
+        if (add_local(c, f->params[i].name, i, f->params[i].ty, 0, 0, 0)) return -1;
+    }
     if (cg_stmt(c, body, f->body)) return -1;
-    int k0 = const_idx(c, 0); if (k0 < 0) return -1;
-    if (sb_printf(body, "PUSH_C %d\nRET\n", k0)) return -1;
+    if (push_const(c, body, 0)) return -1;
+    if (sb_puts(body, "RET\n")) return -1;
     int nl = c->nextslot - f->nparams;
     if (nl < 0 || nl > J_MAX_LOCALS) return -1;
     *nlocals_out = nl;
     return 0;
 }
 
+/* 含局部数组的函数如果递归调用自己（直接或间接），数组存储会被重入覆盖——静态拒绝。 */
+typedef struct { char **v; int n, cap; } NameSet;
+static int nameset_add(NameSet *ns, char *s) {
+    for (int i = 0; i < ns->n; i++) if (strcmp(ns->v[i], s) == 0) return 0;
+    if (ns->n == ns->cap) {
+        int nc = ns->cap ? ns->cap * 2 : 8;
+        char **t = (char **)realloc(ns->v, (size_t)nc * sizeof(char *));
+        if (!t) return -1;
+        ns->v = t; ns->cap = nc;
+    }
+    ns->v[ns->n++] = s;
+    return 0;
+}
+static int collect_calls_expr(Expr *e, NameSet *ns) {
+    if (!e) return 0;
+    if (e->k == E_CALL) { if (nameset_add(ns, e->name)) return -1; }
+    if (collect_calls_expr(e->a, ns) || collect_calls_expr(e->b, ns)) return -1;
+    for (int i = 0; i < e->nargs; i++) if (collect_calls_expr(e->args[i], ns)) return -1;
+    return 0;
+}
+static int collect_calls_stmt(Stmt *s, NameSet *ns) {
+    if (!s) return 0;
+    if (s->k == S_BLOCK) { for (int i = 0; i < s->n; i++) if (collect_calls_stmt(s->list[i], ns)) return -1; return 0; }
+    if (collect_calls_expr(s->cond, ns) || collect_calls_expr(s->e, ns) || collect_calls_expr(s->lhs, ns)) return -1;
+    if (collect_calls_stmt(s->then, ns) || collect_calls_stmt(s->els, ns)) return -1;
+    return 0;
+}
+static int stmt_has_array_decl(Stmt *s) {
+    if (!s) return 0;
+    if (s->k == S_DECL && s->is_array) return 1;
+    if (s->k == S_BLOCK) { for (int i = 0; i < s->n; i++) if (stmt_has_array_decl(s->list[i])) return 1; return 0; }
+    return stmt_has_array_decl(s->then) || stmt_has_array_decl(s->els);
+}
+static int func_index(Func *funcs, int nfuncs, const char *name) {
+    for (int i = 0; i < nfuncs; i++) if (strcmp(funcs[i].name, name) == 0) return i;
+    return -1;
+}
+/* 从 from 出发，能否回到 from。visited 防止无限递归。 */
+static int reaches_self(Func *funcs, int nfuncs, int from, int cur, unsigned char *vis) {
+    NameSet ns; memset(&ns, 0, sizeof ns);
+    if (collect_calls_stmt(funcs[cur].body, &ns)) { free(ns.v); return 1; }
+    int hit = 0;
+    for (int i = 0; i < ns.n && !hit; i++) {
+        int nx = func_index(funcs, nfuncs, ns.v[i]);
+        if (nx < 0) continue;
+        if (nx == from) { hit = 1; break; }
+        if (vis[nx]) continue;
+        vis[nx] = 1;
+        if (reaches_self(funcs, nfuncs, from, nx, vis)) hit = 1;
+    }
+    free(ns.v);
+    return hit;
+}
+
 /* ===================== 对外入口 ===================== */
 static char *dupstr(const char *s) { size_t n = strlen(s) + 1; char *p = (char *)malloc(n); if (p) memcpy(p, s, n); return p; }
 
-int j_cc_compile(const char *src, char **out_asm, char **out_err) {
+static int compile_impl(const char *src, const char *entry, int tool_mode,
+                        char **out_asm, char **out_err) {
     if (out_asm) *out_asm = NULL;
     if (out_err) *out_err = NULL;
     if (!src) { if (out_err) *out_err = dupstr("空源码"); return -1; }
+    if (!entry || !entry[0]) { if (out_err) *out_err = dupstr("入口名为空"); return -1; }
 
     Arena a; a.head = NULL;
     TokVec tv; tv.v = NULL; tv.n = 0; tv.cap = 0;
@@ -721,13 +1081,51 @@ int j_cc_compile(const char *src, char **out_asm, char **out_err) {
     }
     if (p.nfuncs == 0) { if (out_err) *out_err = dupstr("源码里没有函数"); goto done; }
 
-    int mainidx = -1;
-    for (int i = 0; i < p.nfuncs; i++) if (strcmp(p.funcs[i].name, "main") == 0) { mainidx = i; break; }
-    if (mainidx < 0) { if (out_err) *out_err = dupstr("缺少 main 函数（编译器入口）"); goto done; }
-    if (p.funcs[mainidx].nparams != 0) { if (out_err) *out_err = dupstr("main 不能带参数（入口以无参方式调用）"); goto done; }
+    int entryidx = -1;
+    for (int i = 0; i < p.nfuncs; i++) if (strcmp(p.funcs[i].name, entry) == 0) { entryidx = i; break; }
+    if (entryidx < 0) {
+        char msg[256];
+        snprintf(msg, sizeof msg, tool_mode ? "缺少入口函数 '%s'" : "缺少 main 函数（编译器入口）", entry);
+        if (out_err) *out_err = dupstr(msg);
+        goto done;
+    }
+    if (!tool_mode && p.funcs[entryidx].nparams != 0) {
+        if (out_err) *out_err = dupstr("main 不能带参数（入口以无参方式调用）");
+        goto done;
+    }
+    if (p.funcs[entryidx].nparams > J_MAX_PARAMS) {
+        if (out_err) *out_err = dupstr("入口函数参数过多");
+        goto done;
+    }
+
+    /* 局部数组是静态分配的；若函数可递归回到自己，重入会覆盖数组存储。 */
+    for (int i = 0; i < p.nfuncs; i++) {
+        if (!stmt_has_array_decl(p.funcs[i].body)) continue;
+        unsigned char *vis = (unsigned char *)calloc((size_t)p.nfuncs, 1);
+        if (!vis) { if (out_err) *out_err = dupstr("内存不足"); goto done; }
+        int rec = reaches_self(p.funcs, p.nfuncs, i, i, vis);
+        free(vis);
+        if (rec) {
+            char msg[256];
+            snprintf(msg, sizeof msg, "函数 '%s' 声明了局部数组，且可递归调用自身；数组存储会被重入覆盖", p.funcs[i].name);
+            if (out_err) *out_err = dupstr(msg);
+            goto done;
+        }
+    }
 
     c.a = &a; c.funcs = p.funcs; c.nfuncs = p.nfuncs; c.exts = p.exts; c.nexts = p.nexts;
     c.globs = p.globs; c.nglobs = p.nglobs; c.label = 0;
+
+    /* 全局数组先占线性内存的静态区。 */
+    for (int i = 0; i < p.nglobs; i++) {
+        if (!p.globs[i].is_array) continue;
+        uint32_t bytes = (uint32_t)p.globs[i].arr_len * (uint32_t)ty_elem_size(p.globs[i].ty);
+        c.uses_mem = 1;
+        if (mem_alloc(&c, bytes, ty_elem_size(p.globs[i].ty) == 8 ? 8u : 1u, &p.globs[i].base)) {
+            if (out_err) *out_err = dupstr("线性内存不足（全局数组）");
+            goto done;
+        }
+    }
 
     bodies = (SB *)calloc((size_t)p.nfuncs, sizeof(SB));
     nlocalsArr = (int *)calloc((size_t)p.nfuncs, sizeof(int));
@@ -743,11 +1141,29 @@ int j_cc_compile(const char *src, char **out_asm, char **out_err) {
         }
     }
 
-    /* 组装最终汇编文本：常量 -> 全局 -> 各函数 */
+    /* 组装最终汇编文本：常量 -> 全局 -> 线性内存/数据 -> 各函数 */
     for (int i = 0; i < c.ncv; i++) if (sb_printf(&out, ".const %lld\n", (long long)c.cv[i])) goto done;
-    for (int i = 0; i < p.nglobs; i++) if (sb_printf(&out, ".global %lld\n", (long long)p.globs[i].init)) goto done;
+    for (int i = 0; i < p.nglobs; i++) {
+        if (p.globs[i].is_array) continue;
+        if (sb_printf(&out, ".global %lld\n", (long long)p.globs[i].init)) goto done;
+    }
+    if (c.uses_mem) {
+        uint32_t pages = (c.mem_top + J_PAGE - 1u) / J_PAGE;
+        if (pages == 0) pages = 1;
+        if (pages > J_MAX_MEM_PAGES) { if (out_err) *out_err = dupstr("线性内存超过上限"); goto done; }
+        if (sb_printf(&out, ".memory %u\n", pages)) goto done;
+        for (int i = 0; i < c.ndata; i++) {
+            if (sb_printf(&out, ".data %u", c.data[i].off)) goto done;
+            for (uint32_t k = 0; k < c.data[i].len; k++)
+                if (sb_printf(&out, " %02x", c.data[i].bytes[k])) goto done;
+            if (sb_puts(&out, "\n")) goto done;
+        }
+        /* 预留未初始化数组/静态区尾部，保证 data_len = mem_top。 */
+        if (c.mem_top) { if (sb_printf(&out, ".data %u 00\n", c.mem_top - 1u)) goto done; }
+    }
     for (int i = 0; i < p.nfuncs; i++) {
-        if (sb_printf(&out, ".function %d %d %s\n", p.funcs[i].nparams, nlocalsArr[i], i == mainidx ? "main" : "-")) goto done;
+        const char *exp = (i == entryidx) ? entry : "-";
+        if (sb_printf(&out, ".function %d %d %s\n", p.funcs[i].nparams, nlocalsArr[i], exp)) goto done;
         if (sb_putn(&out, bodies[i].p, bodies[i].n)) goto done;
         if (sb_puts(&out, ".end\n")) goto done;
     }
@@ -760,10 +1176,18 @@ done:
     sb_free(&out);
     free(c.cv);
     free(c.locs);
+    free(c.data);
     free(p.funcs);
     free(p.globs);
     free(p.exts);
     free(tv.v);
     ar_free(&a);
     return rc;
+}
+
+int j_cc_compile(const char *src, char **out_asm, char **out_err) {
+    return compile_impl(src, "main", 0, out_asm, out_err);
+}
+int j_cc_compile_tool(const char *src, const char *entry, char **out_asm, char **out_err) {
+    return compile_impl(src, entry, 1, out_asm, out_err);
 }

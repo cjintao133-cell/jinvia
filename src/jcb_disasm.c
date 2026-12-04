@@ -11,7 +11,7 @@ static const char *mn(uint8_t op){
         case OP_ADD:return "add"; case OP_SUB:return "sub"; case OP_MUL:return "mul"; case OP_DIV:return "div"; case OP_MOD:return "mod";
         case OP_AND:return "and"; case OP_OR:return "or"; case OP_XOR:return "xor"; case OP_SHL:return "shl"; case OP_SHR:return "shr"; case OP_NOT:return "not";
         case OP_EQ:return "eq"; case OP_LT:return "lt"; case OP_GT:return "gt"; case OP_LE:return "le"; case OP_GE:return "ge";
-        case OP_JMP:return "jmp"; case OP_JZ:return "jz"; case OP_JNZ:return "jnz"; case OP_CALL:return "call"; case OP_RET:return "ret"; case OP_HALT:return "halt";
+        case OP_JMP:return "jmp"; case OP_JZ:return "jz"; case OP_JNZ:return "jnz"; case OP_CALL:return "call"; case OP_RET:return "ret"; case OP_HALT:return "halt"; case OP_TRAP:return "trap";
         case OP_HOST:return "host";
         case OP_MEM_LOAD:return "mem_load"; case OP_MEM_STORE:return "mem_store"; case OP_MEM_LOAD8:return "mem_load8"; case OP_MEM_STORE8:return "mem_store8";
         case OP_MEM_SIZE:return "mem_size"; case OP_MEM_LOAD32:return "mem_load32"; case OP_MEM_STORE32:return "mem_store32";

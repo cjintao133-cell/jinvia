@@ -19,20 +19,21 @@ run_suite () {
 run_suite cap  src/cap.c tests/test_cap.c
 run_suite jcb  src/jcb_read.c tests/test_jcb.c
 run_suite decode src/jcb_read.c src/jcb_decode.c tests/test_decode.c
-run_suite vm     src/jcb_read.c src/jcb_decode.c src/jcb_vm.c tests/test_vm.c
-run_suite asm    src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_disasm.c tests/test_asm.c
-run_suite edge   src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_edge.c
-run_suite limits src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_limits.c
-run_suite memory src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_memory.c
-run_suite bits   src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_bits.c
-run_suite fillcopy src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_fillcopy.c
-run_suite globals src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_globals.c
-run_suite compare src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c tests/test_compare.c
+run_suite vm     src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_verify.c tests/test_vm.c
+run_suite asm    src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jcb_disasm.c tests/test_asm.c
+run_suite edge   src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_edge.c
+run_suite limits src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_limits.c
+run_suite memory src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_memory.c
+run_suite bits   src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_bits.c
+run_suite fillcopy src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_fillcopy.c
+run_suite globals src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_globals.c
+run_suite compare src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_compare.c
 run_suite embed  src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jinvia.c tests/test_embed.c
 run_suite verify src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jcb_disasm.c tests/test_verify.c
 run_suite float  src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c tests/test_float.c
 run_suite cc     src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jcb_cc.c tests/test_cc.c
 run_suite mcp    src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jinvia.c src/mcp.c tests/test_mcp.c
+run_suite security src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jinvia.c src/mcp.c tests/test_security.c
 
 # CLI 集成：编译 jinvia，跑示例能力，校验退出码与输出
 echo "----- cli integration -----"
@@ -57,6 +58,21 @@ if $CC $FLAGS $INC src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jc
     '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sum-1-to-10"}}' | "$OUT/jinvia" mcp examples 2>/dev/null)
   if echo "$mout" | grep -q "result = 55" && echo "$mout" | grep -q "thermostat-guard"; then echo " [OK] mcp e2e result=55"; else echo " [FAIL] mcp e2e"; fail=1; fi
+  # C 子集工具端到端：源码 -> 带参入口 -> MCP 字符串参数注入
+  c_ok=1
+  for _t in strlen_c count_char kv_get; do
+    _name=$(sed -n 's/^name:[[:space:]]*//p' "examples/$_t/capability.conf" | head -1)
+    "$OUT/jinvia" cc --entry "$_name" "examples/$_t/main.c" "examples/$_t/main.jcbasm" >/dev/null 2>&1 \
+      && "$OUT/jinvia" asm "examples/$_t/main.jcbasm" "examples/$_t/main.jcb" >/dev/null 2>&1 || c_ok=0
+  done
+  cout=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strlen_c","arguments":{"s":"hello"}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"count_char","arguments":{"s":"banana","ch":97}}}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kv_get","arguments":{"data":"a=1;b=42","key":"b"}}}' \
+    | "$OUT/jinvia" mcp examples 2>/dev/null)
+  if [ $c_ok = 1 ] && echo "$cout" | grep -q "result = 5" && echo "$cout" | grep -q "result = 3" && echo "$cout" | grep -q "result = 42"; then
+    echo " [OK] c tools e2e (strlen_c/count_char/kv_get)"
+  else echo " [FAIL] c tools e2e"; fail=1; fi
 else echo " [FAIL] cli build"; fail=1; fi
 
 

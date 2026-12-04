@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/), versioning [SemVer](https://semver.org/).
 
+## [0.2.0] - 2026-12-04
+
+### Security (5 fixes, each with regression tests in `tests/test_security.c`)
+- **MCP JSON input budget**: depth ≤ 32, ≤ 200k nodes, line ≤ 1 MiB, file ≤ 1 MiB. Deep nesting no longer recurses into stack overflow; oversized lines are drained and rejected instead of growing without bound.
+- **Capability binding by name**: `HOST k` now resolves to `needs[k]` through a host-side map, not the host registration order. Added `jinvia_set_grants()`: `needs` is only a *request*; the host's explicit grant table is the approval (default-deny). Duplicate host registration is idempotent.
+- **Wall-clock budget that covers host calls**: the VM switched from `clock()` (CPU time) to `CLOCK_MONOTONIC`; the budget is checked before and after every `OP_HOST`, so a blocking host function can no longer outlive the budget. New distinct error codes `J_ERR_TIMEOUT` / `J_ERR_HOSTBUDGET`.
+- **Load-time limits & entry-path validation**: module bytes ≤ 8 MiB, total decoded code ≤ 4 MiB, `capability.conf` ≤ 64 KiB; `entry` rejects `/`, `\`, `..`, absolute and hidden paths in both `jinvia_load` and MCP. `j_parse` now bounds the DATA section and total code.
+- **Tool identity & host quota**: duplicate tool names are marked ambiguous, hidden from `tools/list`, and refused at `tools/call`; JSON strings containing U+0000 are rejected (prevents name truncation collisions); `j_vm_set_host_budget()` caps HOST calls per invocation (CLI/MCP default 1,000,000).
+
+### Added
+- **Bytecode verifier on the untrusted path**: `jinvia_load` runs `j_verify` before creating the VM (verifies stack height, jump targets, terminators). `j_vm_new` stays raw for direct-engine tests (`j_vm_last_error()` distinguishes causes).
+- **C subset: `char`, pointers, bounded arrays, string literals**: `int*`/`char*`, `&`/`*`, `a[i]`, `int a[10]`, `char b[64]`, `"..."` with escapes. Array indexing performs a signed bounds check and traps (`OP_TRAP`) instead of touching out-of-object memory. New `OP_TRAP`, DATA section (id 5), `.data <off> <hex...>` assembler directive.
+- **Tool entry points with parameters**: `j_cc_compile_tool()` / `jinvia cc --entry NAME`; entry may take `(ptr,len)` string slots. MCP injects string arguments *after* the module's static area (`jinvia_static_size`), so literals/arrays are never overwritten.
+- **Per-call linear-memory reset**: after every `j_vm_call`, memory is zeroed and the DATA section restored, so one invocation cannot leak state into the next.
+- **C tool examples**: `strlen_c`, `count_char`, `kv_get`, built by `examples/build-c-tools.sh`; end-to-end MCP test in `test-c.sh`.
+- Version macros `JINVIA_VERSION_*` (0.2.0) and `serverInfo.version` now report it; `jinvia_last_error()` gives a readable reason.
+
+### Verified
+- C-GATE GREEN: 18 suites × (normal + ASan+UBSan + Valgrind) + CLI integration (incl. C tools end-to-end) + sandbox-showdown 7/7 + fuzz.
+
 ## [0.1.4] - 2026-11-25
 
 ### Security

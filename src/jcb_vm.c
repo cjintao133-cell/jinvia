@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#define _POSIX_C_SOURCE 199309L
 #include "jinvia/jcb.h"
 #include <stdlib.h>
 #include <string.h>
@@ -17,12 +18,24 @@ struct JVM {
     uint64_t  max_millis;   /* 墙钟时间预算(ms),0=不限; 独立于 JLimits 以免 ABI 破坏 */
     uint8_t  *mem; uint32_t mem_size;
     int64_t  *globals; uint32_t nglobals;
+    uint64_t  host_calls, max_host_calls;
+    int       last_err;
 };
+
+/* 单调墙钟（毫秒）。time()/clock() 在沙箱里都不可靠：clock() 统计的是 CPU 时间，
+ * 宿主阻塞时不会前进，所以预算必须用 CLOCK_MONOTONIC。 */
+static uint64_t now_ms(void){
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return 0;
+    return (uint64_t)ts.tv_sec*1000ULL + (uint64_t)(ts.tv_nsec/1000000L);
+}
 
 JLimits j_vm_default_limits(void){
     JLimits l; l.max_steps = 10000000ULL; l.max_stack = 4096; l.max_frames = 256; return l;
 }
 void j_vm_set_time_budget(JVM *vm, uint64_t ms){ if(!vm) return; vm->max_millis = ms; }
+void j_vm_set_host_budget(JVM *vm, uint64_t max_calls){ if(!vm) return; vm->max_host_calls = max_calls; }
+int j_vm_last_error(const JVM *vm){ return vm ? vm->last_err : J_ERR_VM; }
 void j_vm_set_limits(JVM *vm, JLimits lim){
     if(!vm) return;
     JLimits d = j_vm_default_limits();
@@ -66,6 +79,12 @@ JVM *j_vm_new(const JModule *m){
         vm->mem_size = (uint32_t)m->mem_pages * J_PAGE;
         vm->mem = (uint8_t*)calloc(vm->mem_size, 1);
         if(!vm->mem){ j_vm_free(vm); return NULL; }
+        if(m->data_len){
+            if(m->data_len > vm->mem_size){ vm->err=J_ERR_FMT; }
+            else memcpy(vm->mem, m->data, m->data_len);
+        }
+    } else if(m->data_len){
+        vm->err=J_ERR_FMT;
     }
     if(m->nglobals){
         vm->nglobals = m->nglobals;
@@ -103,6 +122,15 @@ static int enter(JVM *vm, uint32_t f, Frame *frames, uint32_t *nf){
 }
 
 uint32_t j_vm_mem_size(JVM *vm){ return vm ? vm->mem_size : 0; }
+/* 恢复线性内存到模块初始状态：清零后重新写入 DATA 段。
+ * 每次调用结束后执行，避免一次调用的中间状态泄漏到下一次（宿主预注入的数据
+ * 在下一次调用前由宿主重新写入）。 */
+static void reset_mem(JVM *vm){
+    if(!vm || !vm->mem) return;
+    memset(vm->mem, 0, vm->mem_size);
+    if(vm->m->data_len && vm->m->data_len <= vm->mem_size)
+        memcpy(vm->mem, vm->m->data, vm->m->data_len);
+}
 int j_vm_mem_write(JVM *vm, uint32_t off, const void *src, uint32_t len){
     if(!vm) return -1;
     if(len && !src) return -1;
@@ -116,15 +144,19 @@ int j_vm_call(JVM *vm, uint32_t func, const int64_t *args, uint32_t nargs, int64
     if(func>=vm->m->nfuncs) return J_ERR_FMT;
     if(nargs!=vm->m->funcs[func].nparams) return J_ERR_FMT;
     vm->sp=0;
+    vm->last_err=J_OK;
+    vm->host_calls=0;
     for(uint32_t i=0;i<nargs;i++){ int r=pushv(vm,args[i]); if(r) return r; }
 
     Frame frames[J_VM_FRAMES_CAP]; uint32_t nf=0;
-    int rc=J_OK; int64_t res=0; uint64_t steps=0; clock_t t0=clock();
+    int rc=J_OK; int64_t res=0; uint64_t steps=0; uint64_t t0=now_ms();
     if((rc=enter(vm,func,frames,&nf))) goto cleanup;
 
     while(nf>0){
         if(++steps>vm->lim.max_steps){ rc=J_ERR_VM; break; }
-        if(vm->max_millis && (steps & 0xFFFu)==0u){ if(((clock()-t0)*1000.0/(double)CLOCKS_PER_SEC) > (double)vm->max_millis){ rc=J_ERR_VM; break; } }
+        if(vm->max_millis && (steps & 0x3FFu)==0u){
+            if(now_ms()-t0 > vm->max_millis){ rc=J_ERR_TIMEOUT; break; }
+        }
         Frame *fr=&frames[nf-1];
         if(fr->pc>=vm->nins[fr->func]){ rc=J_ERR_VM; break; }
         JInstr in=vm->ins[fr->func][fr->pc];
@@ -178,8 +210,13 @@ int j_vm_call(JVM *vm, uint32_t func, const int64_t *args, uint32_t nargs, int64
             case OP_CALL: fr->pc++; if((rc=enter(vm,in.arg,frames,&nf))) goto cleanup; break;
             case OP_HOST:{
                 if(!vm->host){rc=J_ERR_VM;break;}
+                if(vm->max_host_calls && ++vm->host_calls > vm->max_host_calls){ rc=J_ERR_HOSTBUDGET; break; }
+                /* 宿主调用前后都检查墙钟：宿主自身阻塞时 CPU 时钟不会前进，
+                 * 只有单调墙钟能在返回后立刻发现超时。 */
+                if(vm->max_millis && now_ms()-t0 > vm->max_millis){ rc=J_ERR_TIMEOUT; break; }
                 int64_t a; if(popv(vm,&a)){rc=J_ERR_VM;break;}
                 int64_t r=vm->host(vm->host_ud,in.arg,a);
+                if(vm->max_millis && now_ms()-t0 > vm->max_millis){ rc=J_ERR_TIMEOUT; break; }
                 if(pushv(vm,r)){rc=J_ERR_VM;break;} fr->pc++;
             }break;
             case OP_RET:{
@@ -255,13 +292,16 @@ int j_vm_call(JVM *vm, uint32_t func, const int64_t *args, uint32_t nargs, int64
             case OP_MEM_STORE8:{ int64_t v,a; if(popv(vm,&v)||popv(vm,&a)){rc=J_ERR_VM;break;}
                 if(a<0){rc=J_ERR_VM;break;} uint64_t ua=(uint64_t)a; if(ua>=(uint64_t)vm->mem_size){rc=J_ERR_VM;break;}
                 vm->mem[ua]=(uint8_t)v; fr->pc++; }break;
+            case OP_TRAP:{ rc=J_ERR_VM; break; }
             case OP_HALT:{ res=(vm->sp>0)?vm->stack[vm->sp-1]:0; rc=J_OK; goto cleanup; }
             default: rc=J_ERR_VM; break;
         }
         if(rc) break;
     }
 cleanup:
+    vm->last_err=rc;
     for(uint32_t i=0;i<nf;i++) free(frames[i].locals);
+    reset_mem(vm);
     if(rc==J_OK && result) *result=res;
     return rc;
 }

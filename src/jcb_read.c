@@ -101,8 +101,23 @@ static int parse_memory(JR *sr, JModule *m) {
     return J_OK;
 }
 
+/* DATA 段（id=5）：线性内存的初始字节。上限受 J_MAX_DATA 与 mem_pages 双重约束。
+ * 允许字符串字面量、只读常量等；加载期一次性拷贝，运行期不可增长。 */
+static int parse_data(JR *sr, JModule *m, uint32_t size) {
+    if (size > J_MAX_DATA) return J_ERR_LIMIT;
+    free(m->data);
+    m->data = NULL; m->data_len = 0;
+    if (!size) return J_OK;
+    m->data = (uint8_t *)malloc(size);
+    if (!m->data) return J_ERR_OOM;
+    memcpy(m->data, sr->p, size);
+    m->data_len = size;
+    return J_OK;
+}
+
 int j_parse(const uint8_t *buf, size_t len, JModule *out) {
     if (!buf || !out) return J_ERR_EOF;
+    if (len > J_MAX_MODULE_BYTES) return J_ERR_LIMIT;
     memset(out, 0, sizeof(*out));
     JR r = { buf, buf + len };
     int e;
@@ -127,9 +142,22 @@ int j_parse(const uint8_t *buf, size_t len, JModule *out) {
             case 7: e = parse_exports(&sr, out); if (e) goto fail; break;
             case 3: e = parse_memory(&sr, out);  if (e) goto fail; break;
             case 4: e = parse_globals(&sr, out); if (e) goto fail; break;
+            case 5: e = parse_data(&sr, out, size); if (e) goto fail; break;
             default: break;
         }
         r.p += size;
+    }
+    /* 总量预算：解码前的代码字节数与初始数据都必须有上限，避免一个合法
+     * 头部声明巨大区段导致加载期内存/CPU 爆炸。 */
+    {
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < out->nfuncs; i++) total += out->funcs[i].code_len;
+        if (total > J_MAX_TOTAL_CODE) { e = J_ERR_LIMIT; goto fail; }
+    }
+    if (out->data_len) {
+        if (!out->mem_pages || out->data_len > (uint64_t)out->mem_pages * J_PAGE) {
+            e = J_ERR_FMT; goto fail;
+        }
     }
     return J_OK;
 fail:
@@ -142,6 +170,7 @@ void j_free(JModule *m) {
     free(m->consts); m->consts = NULL;
     if (m->funcs) { for (uint32_t i = 0; i < m->nfuncs; i++) free(m->funcs[i].code); free(m->funcs); m->funcs = NULL; }
     free(m->globals); m->globals = NULL;
+    free(m->data); m->data = NULL; m->data_len = 0;
     free(m->export_names); m->export_names = NULL;
     free(m->export_idx); m->export_idx = NULL;
     m->nconsts = m->nfuncs = m->nexports = m->nglobals = 0;

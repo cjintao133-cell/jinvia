@@ -38,6 +38,31 @@ static int compile_run(const char *src, int64_t *out) {
     return 0;
 }
 
+/* C 源码 -> 工具入口（可带参）-> 运行；membuf 非空时先写入线性内存 off。 */
+static int compile_tool_run(const char *src, const char *entry, int64_t *args, uint32_t nargs,
+                            const char *membuf, uint32_t memoff, uint32_t memlen, int64_t *out) {
+    char *asmtxt = NULL, *err = NULL;
+    if (j_cc_compile_tool(src, entry, &asmtxt, &err) != 0) { if (err) printf("    [cc] %s\n", err); free(err); return -1; }
+    free(err);
+    uint8_t *buf = NULL; size_t len = 0;
+    int rc = j_asm(asmtxt, &buf, &len);
+    free(asmtxt);
+    if (rc != J_OK) return -2;
+    JModule m;
+    if (j_parse(buf, len, &m) != J_OK) { free(buf); return -3; }
+    free(buf);
+    if ((rc = j_verify(&m)) != J_OK) { j_free(&m); return -4; }
+    JVM *vm = j_vm_new(&m);
+    if (!vm) { j_free(&m); return -5; }
+    if (membuf) { if (j_vm_mem_write(vm, memoff, membuf, memlen) != 0) { j_vm_free(vm); j_free(&m); return -7; } }
+    int64_t r = 0;
+    rc = j_vm_call(vm, entry_of(&m, entry), args, nargs, &r);
+    j_vm_free(vm); j_free(&m);
+    if (rc != J_OK) return -6;
+    *out = r;
+    return 0;
+}
+
 static void expect(const char *label, const char *src, int64_t want, int ln) {
     int64_t got = 0;
     int rc = compile_run(src, &got);
@@ -125,6 +150,70 @@ int main(void) {
         NULL
     };
     for (int i = 0; bad[i]; i++) expect_reject("reject_batch", bad[i], __LINE__);
+
+    /* --- Phase 2: char / 有界数组 / 指针 / 字符串字面量 --- */
+    expect("char_array_string",
+           "int main(){ char b[8]; char *s=\"abc\"; int i=0; while(s[i]!=0){ b[i]=s[i]; i=i+1; } b[i]=0; return i*10+b[1]; }",
+           128, __LINE__);
+    expect("global_char_array",
+           "char g[4]; int main(){ g[0]=65; g[1]=66; return g[0]+g[1]; }",
+           131, __LINE__);
+    expect("int_array_sum",
+           "int main(){ int a[4]; a[0]=1; a[1]=2; a[2]=3; a[3]=4; int s=0; int i=0; while(i<4){ s=s+a[i]; i=i+1; } return s; }",
+           10, __LINE__);
+    expect("pointer_write",
+           "int main(){ int a[2]; int *p; p=&a[0]; *p=7; p[1]=5; return a[0]+a[1]; }",
+           12, __LINE__);
+    expect("string_escape",
+           "int main(){ char *s=\"a\\nb\"; return s[1]; }",
+           10, __LINE__);
+    expect("char_truncate",
+           "int main(){ char c; c=300; return c; }",
+           44, __LINE__);
+    expect("ptr_param",
+           "int slen(char *s,int n){ int i=0; while(i<n && s[i]!=0) i=i+1; return i; }"
+           "int main(){ return slen(\"hello\",5); }",
+           5, __LINE__);
+    expect("array_helper_nonrecursive",
+           "int fib(int n){ if(n<2) return n; return fib(n-1)+fib(n-2); }"
+           "int f(){ int a[2]; a[0]=3; a[1]=4; return a[0]+a[1]; }"
+           "int main(){ return fib(10)+f(); }",
+           62, __LINE__);
+
+    /* 数组越界：编译通过，运行时必须 TRAP，而不是读写越界内存 */
+    {
+        int64_t r = 0;
+        int64_t hi = 2, neg = -1, ok = 1;
+        int rc_hi = compile_tool_run("int f(int k){ int a[2]; a[k]=1; return 0; }", "f", &hi, 1, NULL, 0, 0, &r);
+        int rc_neg = compile_tool_run("int f(int k){ int a[2]; a[k]=1; return 0; }", "f", &neg, 1, NULL, 0, 0, &r);
+        int rc_ok = compile_tool_run("int f(int k){ int a[2]; a[k]=1; return a[k]; }", "f", &ok, 1, NULL, 0, 0, &r);
+        ck(rc_hi != 0, "array high index traps", __LINE__);
+        ck(rc_neg != 0, "array negative index traps", __LINE__);
+        ck(rc_ok == 0 && r == 1, "array in-range index works", __LINE__);
+    }
+
+    /* 工具入口：允许参数，导出名就是入口名 */
+    {
+        int64_t a[2] = {4, 2}, r = 0;
+        ck(compile_tool_run("int tool(int a,int b){ return a*10+b; }", "tool", a, 2, NULL, 0, 0, &r) == 0 && r == 42,
+           "tool entry with params", __LINE__);
+    }
+    {
+        int64_t a[2] = {0, 5}, r = 0;
+        ck(compile_tool_run("int slen(char *s,int n){ int i=0; while(i<n && s[i]!=0) i=i+1; return i; }",
+                            "slen", a, 2, "hello", 0, 5, &r) == 0 && r == 5,
+           "tool string param via linear memory", __LINE__);
+    }
+
+    /* 含局部数组且可递归到自身的函数：静态拒绝（避免重入覆盖数组） */
+    expect_reject("reject_recursive_array",
+                  "int f(int n){ int a[2]; if(n==0) return 0; return f(n-1); } int main(){ return f(2); }", __LINE__);
+    expect_reject("reject_mutual_recursive_array",
+                  "int a(int n){ int x[2]; if(n==0) return 0; return b(n-1); }"
+                  "int b(int n){ return a(n); } int main(){ return a(2); }", __LINE__);
+    /* 数组整体赋值 / 下标目标非法 */
+    expect_reject("reject_array_assign", "int main(){ int a[2]; int b[2]; a=b; return 0; }", __LINE__);
+    expect_reject("reject_scalar_addr", "int main(){ int x; int *p; p=&x; return 0; }", __LINE__);
 
     printf(fails ? "test_cc: %d FAIL\n" : "test_cc: ALL PASS\n", fails);
     return fails ? 1 : 0;

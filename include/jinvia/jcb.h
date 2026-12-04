@@ -6,10 +6,17 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define JINVIA_VERSION_MAJOR 0
+#define JINVIA_VERSION_MINOR 2
+#define JINVIA_VERSION_PATCH 0
+#define JINVIA_VERSION_STRING "0.2.0"
+
 typedef enum {
     J_OK = 0,
     J_ERR_EOF = -1, J_ERR_MAGIC = -2, J_ERR_VERSION = -3, J_ERR_SECTION = -4,
     J_ERR_LIMIT = -5, J_ERR_OOM = -6, J_ERR_FMT = -7, J_ERR_VM = -8,
+    J_ERR_TIMEOUT = -9,    /* 墙钟预算耗尽（区别于普通 VM 错误） */
+    J_ERR_HOSTBUDGET = -10,/* 宿主调用次数配额耗尽 */
 } JErr;
 
 enum {
@@ -22,6 +29,7 @@ enum {
     OP_MEM_LOAD=0x60, OP_MEM_STORE=0x61, OP_MEM_LOAD8=0x62, OP_MEM_STORE8=0x63, OP_MEM_SIZE=0x64,
     OP_MEM_LOAD32=0x65, OP_MEM_STORE32=0x66, OP_MEM_FILL=0x67, OP_MEM_COPY=0x68,
     OP_G_GET=0x70, OP_G_SET=0x71,
+    OP_TRAP=0x7F,   /* 立即中止：数组越界等确定性失败（无操作数） */
     OP_F64_ADD=0x80, OP_F64_SUB=0x81, OP_F64_MUL=0x82, OP_F64_DIV=0x83,
     OP_F64_NEG=0x84, OP_F64_ABS=0x85,
     OP_F64_EQ=0x86, OP_F64_LT=0x87, OP_F64_GT=0x88, OP_F64_LE=0x89, OP_F64_GE=0x8A,
@@ -41,6 +49,9 @@ enum {
 #define J_PAGE        4096
 #define J_MAX_MEM_PAGES 16   /* 64KB 上限，嵌入式友好 */
 #define J_MAX_GLOBALS  1024
+#define J_MAX_MODULE_BYTES (8u * 1024u * 1024u)  /* 单个 .jcb 文件上限 */
+#define J_MAX_TOTAL_CODE   (4u * 1024u * 1024u)  /* 全模块解码前代码总量上限 */
+#define J_MAX_DATA         (J_MAX_MEM_PAGES * J_PAGE)
 
 typedef struct { uint32_t nparams, nlocals, code_len; uint8_t *code; } JFunc;
 
@@ -50,6 +61,7 @@ typedef struct {
     char     (*export_names)[J_MAX_NAME]; uint32_t *export_idx; uint32_t nexports;
     uint32_t mem_pages;   /* LINEAR MEMORY 大小（页），0=无内存 */
     int64_t  *globals; uint32_t nglobals;  /* 模块级可变全局变量的初始值 */
+    uint8_t  *data; uint32_t data_len;     /* DATA 段：线性内存的初始字节（字符串字面量等） */
 } JModule;
 
 int  j_parse(const uint8_t *buf, size_t len, JModule *out);
@@ -76,12 +88,17 @@ int  j_disasm(const JModule *m, char *out, size_t cap);
 typedef int64_t (*JHostFn)(void *ud, uint32_t host_idx, int64_t arg);
 typedef struct JVM JVM;
 typedef struct { uint64_t max_steps; uint32_t max_stack; uint32_t max_frames; } JLimits;
+/* 创建执行机。注意：j_vm_new 不隐式校验字节码（保留直接执行原始指令流的
+ * 能力，供测试/调试用）。处理不可信模块时，必须先 j_verify(&m)；jinvia_load
+ * 已内置这一步。 */
 JVM *j_vm_new(const JModule *m);
 void j_vm_free(JVM *vm);
 void j_vm_set_host(JVM *vm, JHostFn fn, void *ud);
 JLimits j_vm_default_limits(void);
 void    j_vm_set_limits(JVM *vm, JLimits lim);   /* 宿主收紧资源预算；超容量自动钳制 */
 void    j_vm_set_time_budget(JVM *vm, uint64_t ms); /* 墙钟时间预算(毫秒,0=不限)，防单次调用卡死宿主；不影响 JLimits 布局 */
+void    j_vm_set_host_budget(JVM *vm, uint64_t max_calls); /* 单次调用中 HOST 次数上限，0=不限 */
+int     j_vm_last_error(const JVM *vm); /* 最近一次 j_vm_call 的错误码（便于区分超时/越界/除零） */
 /* 执行函数 func（参数 args/nargs），结果写入 *result。成功 J_OK。 */
 int  j_vm_call(JVM *vm, uint32_t func, const int64_t *args, uint32_t nargs, int64_t *result);
 /* 线性内存访问（供 MCP 参数注入等宿主侧使用）：返回字节大小 / 写入若干字节（越界返回 -1）。 */

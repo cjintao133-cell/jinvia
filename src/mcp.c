@@ -32,6 +32,12 @@ static int sbf(SB *b, const char *f, ...) {
 }
 static void sbfree(SB *b) { free(b->p); b->p = NULL; b->n = b->cap = 0; }
 
+/* ---------- 输入预算：MCP 是不可信输入边界，必须有硬上限 ---------- */
+#define J_MCP_MAX_DEPTH  32u          /* JSON 嵌套深度 */
+#define J_MCP_MAX_NODES  200000u      /* 单条请求的 JSON 节点数 */
+#define J_MCP_MAX_LINE   (1024u*1024u)/* 单行请求上限 1MB */
+#define J_MCP_MAX_FILE   (1024u*1024u)/* capability.conf / .jcb 读取上限 */
+
 /* ---------- 极简 JSON（值模型 + 递归下降解析 + 序列化） ---------- */
 typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } JK;
 typedef struct JV JV;
@@ -45,7 +51,7 @@ static void jfree(JV *v) {
 }
 static JV *jnew(JK k) { JV *v = (JV *)calloc(1, sizeof(JV)); if (v) v->k = k; return v; }
 
-typedef struct { const char *s; size_t i, n; int err; } JP;
+typedef struct { const char *s; size_t i, n; int err; unsigned nodes; } JP;
 static void jws(JP *p) { while (p->i < p->n && (p->s[p->i] == ' ' || p->s[p->i] == '\t' || p->s[p->i] == '\r' || p->s[p->i] == '\n')) p->i++; }
 
 static void put_utf8(SB *o, unsigned cp) {
@@ -94,6 +100,9 @@ static char *jstr_parse(JP *p) {
                         if (!hex4(p, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                         else p->i = save;
                     }
+                    /* U+0000 会把 C 字符串截断，导致工具名/参数“看起来不同、实际相同”。
+                     * 这是经典的身份混淆入口，直接拒绝含 NUL 的 JSON 字符串。 */
+                    if (cp == 0) { sbfree(&o); p->err = 1; return NULL; }
                     put_utf8(&o, cp);
                     break;
                 }
@@ -106,13 +115,14 @@ static char *jstr_parse(JP *p) {
     sbfree(&o); p->err = 1; return NULL;
 }
 
-static JV *jval(JP *p);
-static JV *jarr_parse(JP *p) {
+static JV *jval(JP *p, unsigned depth);
+static JV *jarr_parse(JP *p, unsigned depth) {
+    if (depth > J_MCP_MAX_DEPTH) { p->err = 1; return NULL; }
     p->i++; JV *a = jnew(J_ARR); if (!a) { p->err = 1; return NULL; }
     jws(p);
     if (p->i < p->n && p->s[p->i] == ']') { p->i++; return a; }
     for (;;) {
-        JV *e = jval(p); if (!e) { jfree(a); return NULL; }
+        JV *e = jval(p, depth + 1); if (!e) { jfree(a); return NULL; }
         JV **nv = (JV **)realloc(a->v, (size_t)(a->n + 1) * sizeof(JV *)); if (!nv) { jfree(e); jfree(a); p->err = 1; return NULL; }
         a->v = nv; a->v[a->n++] = e;
         jws(p);
@@ -121,7 +131,8 @@ static JV *jarr_parse(JP *p) {
         jfree(a); p->err = 1; return NULL;
     }
 }
-static JV *jobj_parse(JP *p) {
+static JV *jobj_parse(JP *p, unsigned depth) {
+    if (depth > J_MCP_MAX_DEPTH) { p->err = 1; return NULL; }
     p->i++; JV *o = jnew(J_OBJ); if (!o) { p->err = 1; return NULL; }
     jws(p);
     if (p->i < p->n && p->s[p->i] == '}') { p->i++; return o; }
@@ -132,7 +143,7 @@ static JV *jobj_parse(JP *p) {
         jws(p);
         if (p->i >= p->n || p->s[p->i] != ':') { free(k); jfree(o); p->err = 1; return NULL; }
         p->i++;
-        JV *v = jval(p); if (!v) { free(k); jfree(o); return NULL; }
+        JV *v = jval(p, depth + 1); if (!v) { free(k); jfree(o); return NULL; }
         JV **nv = (JV **)realloc(o->v, (size_t)(o->n + 1) * sizeof(JV *));
         char **nk = (char **)realloc(o->key, (size_t)(o->n + 1) * sizeof(char *));
         if (!nv || !nk) { free(k); jfree(v); free(nv); free(nk); jfree(o); p->err = 1; return NULL; }
@@ -143,12 +154,13 @@ static JV *jobj_parse(JP *p) {
         jfree(o); p->err = 1; return NULL;
     }
 }
-static JV *jval(JP *p) {
+static JV *jval(JP *p, unsigned depth) {
+    if (depth > J_MCP_MAX_DEPTH || ++p->nodes > J_MCP_MAX_NODES) { p->err = 1; return NULL; }
     jws(p);
     if (p->i >= p->n) { p->err = 1; return NULL; }
     char c = p->s[p->i];
-    if (c == '{') return jobj_parse(p);
-    if (c == '[') return jarr_parse(p);
+    if (c == '{') return jobj_parse(p, depth);
+    if (c == '[') return jarr_parse(p, depth);
     if (c == '"') { char *s = jstr_parse(p); if (!s) return NULL; JV *v = jnew(J_STR); if (!v) { free(s); p->err = 1; return NULL; } v->str = s; return v; }
     if (c == 't' && p->i + 4 <= p->n && !strncmp(p->s + p->i, "true", 4)) { p->i += 4; JV *v = jnew(J_BOOL); if (v) v->b = 1; return v; }
     if (c == 'f' && p->i + 5 <= p->n && !strncmp(p->s + p->i, "false", 5)) { p->i += 5; JV *v = jnew(J_BOOL); if (v) v->b = 0; return v; }
@@ -163,8 +175,8 @@ static JV *jval(JP *p) {
       JV *v = jnew(J_NUM); if (!v) { p->err = 1; return NULL; } v->num = strtod(buf, NULL); return v; }
 }
 static JV *jparse(const char *s, size_t n) {
-    JP p; p.s = s; p.i = 0; p.n = n; p.err = 0;
-    JV *v = jval(&p);
+    JP p; p.s = s; p.i = 0; p.n = n; p.err = 0; p.nodes = 0;
+    JV *v = jval(&p, 0);
     if (p.err) { jfree(v); return NULL; }
     jws(&p);
     if (p.i != p.n) { jfree(v); return NULL; }
@@ -209,13 +221,13 @@ static void jemit(SB *o, JV *v) {
 }
 
 /* ---------- 能力包扫描 = 工具注册表 ---------- */
-typedef struct { char *name; char *does; char *dir; SrCap cap; } Tool;
+typedef struct { char *name; char *does; char *dir; SrCap cap; int ambiguous; } Tool;
 typedef struct { Tool *t; int n; } ToolSet;
 
 static char *read_all(const char *path) {
     FILE *f = fopen(path, "rb"); if (!f) return NULL;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return NULL; }
+    if (sz < 0 || (size_t)sz > J_MCP_MAX_FILE) { fclose(f); return NULL; }
     char *b = (char *)malloc((size_t)sz + 1); if (!b) { fclose(f); return NULL; }
     size_t r = fread(b, 1, (size_t)sz, f); fclose(f); b[r] = 0; return b;
 }
@@ -233,7 +245,7 @@ static ToolSet load_tools(const char *dir) {
         if (sr_cap_parse(conf, &cap) == 0 && cap.name[0]) {
             Tool t; t.name = strdup(cap.name); t.does = strdup(cap.does[0] ? cap.does : "(no description)");
             char dp[1200]; snprintf(dp, sizeof dp, "%s/%s", dir, de->d_name); t.dir = strdup(dp);
-            t.cap = cap;
+            t.cap = cap; t.ambiguous = 0;
             Tool *nt = (Tool *)realloc(ts.t, (size_t)(ts.n + 1) * sizeof(Tool));
             if (nt && t.name && t.does && t.dir) { ts.t = nt; ts.t[ts.n++] = t; }
             else { free(t.name); free(t.does); free(t.dir); free(nt); }
@@ -241,6 +253,10 @@ static ToolSet load_tools(const char *dir) {
         free(conf);
     }
     closedir(d);
+    /* 重名工具是身份混淆的入口：两个目录注册同名工具时，两边都标记为歧义并拒绝调用。 */
+    for (int i = 0; i < ts.n; i++)
+        for (int k = i + 1; k < ts.n; k++)
+            if (!strcmp(ts.t[i].name, ts.t[k].name)) { ts.t[i].ambiguous = 1; ts.t[k].ambiguous = 1; }
     return ts;
 }
 
@@ -255,6 +271,8 @@ static const char *errname(int rc) {
         case JINVIA_OK: return "OK";
         case J_ERR_FMT: return "format/verify failed";
         case J_ERR_VM: return "runtime error (bounds/budget/div0)";
+        case J_ERR_TIMEOUT: return "wall-clock time budget exceeded";
+        case J_ERR_HOSTBUDGET: return "host call quota exceeded";
         case JINVIA_ERR_NEEDS: return "refused: undeclared host capability (default deny)";
         case JINVIA_ERR_HOSTIDX: return "refused: HOST index out of range";
         case JINVIA_ERR_NOLOAD: return "not loaded";
@@ -266,6 +284,15 @@ static const char *errname(int rc) {
 static int is_bool_type(const char *t) { return t && (strcmp(t, "bool") == 0 || strcmp(t, "boolean") == 0); }
 /* 是否字符串类型的参数声明 */
 static int is_string_type(const char *t) { return t && (strcmp(t, "string") == 0 || strcmp(t, "str") == 0); }
+/* entry 只允许同目录普通文件名：拒绝 / \ .. 和隐藏文件，防止路径穿越。 */
+static int entry_is_safe(const char *e) {
+    if (!e || !e[0]) return 1;
+    if (strlen(e) >= SR_ENTRY_MAX) return 0;
+    if (strstr(e, "..")) return 0;
+    if (strchr(e, '/') || strchr(e, '\\')) return 0;
+    if (e[0] == '.') return 0;
+    return 1;
+}
 
 /* 把 JSON 参数值转成 VM 用的 i64；成功 0。
  * -1 缺失（含 null），-2 超出 i64 范围，-3 类型不符（int 要求整值 / bool 要求布尔）。 */
@@ -310,12 +337,14 @@ static int run_tool(Tool *t, JV *arguments, int64_t *res, char *errbuf, size_t e
     char *conf = read_all(cp); if (!conf) { snprintf(errbuf, errcap, "cannot read capability.conf"); return -1; }
     SrCap cap;
     if (sr_cap_parse(conf, &cap) != 0) { free(conf); snprintf(errbuf, errcap, "bad capability.conf"); return -1; }
+    if (!entry_is_safe(cap.entry)) { free(conf); snprintf(errbuf, errcap, "unsafe entry path in capability.conf"); return -1; }
     snprintf(jp, sizeof jp, "%s/%s", t->dir, cap.entry[0] ? cap.entry : "main.jcb");
     FILE *jf = fopen(jp, "rb");
     if (!jf) { free(conf); snprintf(errbuf, errcap, "cannot read bytecode"); return -1; }
     fseek(jf, 0, SEEK_END); long sz = ftell(jf); fseek(jf, 0, SEEK_SET);
-    unsigned char *jcb = (unsigned char *)malloc((size_t)(sz > 0 ? sz : 1));
-    size_t jl = jcb ? fread(jcb, 1, (size_t)(sz > 0 ? sz : 0), jf) : 0;
+    if (sz <= 0 || (size_t)sz > J_MAX_MODULE_BYTES) { fclose(jf); free(conf); snprintf(errbuf, errcap, "bytecode file size out of range"); return -1; }
+    unsigned char *jcb = (unsigned char *)malloc((size_t)sz);
+    size_t jl = jcb ? fread(jcb, 1, (size_t)sz, jf) : 0;
     fclose(jf);
 
     int ret = -1;
@@ -334,7 +363,7 @@ static int run_tool(Tool *t, JV *arguments, int64_t *res, char *errbuf, size_t e
      *   int/bool -> 1 个 i64 槽；string -> 2 个槽（ptr, len，字节写入线性内存）。 */
     int64_t argv[SR_PARAMS_MAX * 2];
     uint32_t nargs = 0;
-    uint32_t mem_off = 0, msize = jinvia_mem_size(rt);
+    uint32_t mem_off = jinvia_static_size(rt), msize = jinvia_mem_size(rt);
     for (int i = 0; i < cap.params_count; i++) {
         const char *pn = cap.params[i].name;
         const char *pt = cap.params[i].type;
@@ -390,7 +419,7 @@ static void handle_request(const char *tools_dir, JV *req, FILE *out) {
     if (!strcmp(method, "initialize")) {
         SB o; memset(&o, 0, sizeof o);
         sbz(&o, "{\"jsonrpc\":\"2.0\",\"id\":"); jemit(&o, idv);
-        sbz(&o, ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"jinvia\",\"version\":\"0.1.0\"}}}\n");
+        sbz(&o, ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"jinvia\",\"version\":\"" JINVIA_VERSION_STRING "\"}}}\n");
         fwrite(o.p, 1, o.n, out); fflush(out); sbfree(&o);
         return;
     }
@@ -403,11 +432,14 @@ static void handle_request(const char *tools_dir, JV *req, FILE *out) {
         ToolSet ts = load_tools(tools_dir);
         SB o; memset(&o, 0, sizeof o);
         sbz(&o, "{\"jsonrpc\":\"2.0\",\"id\":"); jemit(&o, idv); sbz(&o, ",\"result\":{\"tools\":[");
-        for (int i = 0; i < ts.n; i++) {
-            if (i) sbz(&o, ",");
+        { int emitted = 0;
+          for (int i = 0; i < ts.n; i++) {
+            if (ts.t[i].ambiguous) continue;   /* 重名工具不对外暴露 */
+            if (emitted++) sbz(&o, ",");
             sbz(&o, "{\"name\":"); jesc(&o, ts.t[i].name);
             sbz(&o, ",\"description\":"); jesc(&o, ts.t[i].does);
             sbz(&o, ",\"inputSchema\":"); emit_input_schema(&o, &ts.t[i].cap); sbz(&o, "}");
+          }
         }
         sbz(&o, "]}}\n");
         fwrite(o.p, 1, o.n, out); fflush(out); sbfree(&o); toolset_free(&ts);
@@ -422,6 +454,7 @@ static void handle_request(const char *tools_dir, JV *req, FILE *out) {
         Tool *hit = NULL;
         for (int i = 0; i < ts.n; i++) if (!strcmp(ts.t[i].name, name)) { hit = &ts.t[i]; break; }
         if (!hit) { emit_error(out, idv, -32602, "unknown tool"); toolset_free(&ts); return; }
+        if (hit->ambiguous) { emit_error(out, idv, -32602, "ambiguous tool name (duplicate registration refused)"); toolset_free(&ts); return; }
         int64_t res = 0; char eb[256] = {0};
         int rc = run_tool(hit, arguments, &res, eb, sizeof eb);
         SB o; memset(&o, 0, sizeof o);
@@ -446,6 +479,10 @@ static long read_line(char **line, size_t *cap, FILE *in) {
     }
     while ((c = fgetc(in)) != EOF) {
         got = 1;
+        if (n + 1 >= J_MCP_MAX_LINE) {   /* 超长行：丢弃剩余部分并报错，不无限增长 */
+            while ((c = fgetc(in)) != EOF && c != '\n') { }
+            return -3;
+        }
         if (n + 1 >= *cap) {
             size_t nc = *cap * 2; char *t = (char *)realloc(*line, nc);
             if (!t) return -2;
@@ -460,6 +497,7 @@ static long read_line(char **line, size_t *cap, FILE *in) {
 }
 
 int j_mcp_handle_line(const char *tools_dir, const char *line, size_t len, FILE *out) {
+    if (len > J_MCP_MAX_LINE) { emit_error(out, NULL, -32700, "request too large"); return 0; }
     JV *req = jparse(line, len);
     if (!req) { emit_error(out, NULL, -32700, "parse error"); return 0; }
     if (req->k != J_OBJ) { emit_error(out, NULL, -32600, "invalid request"); jfree(req); return 0; }
@@ -471,7 +509,10 @@ int j_mcp_handle_line(const char *tools_dir, const char *line, size_t len, FILE 
 int j_mcp_serve(const char *tools_dir, FILE *in, FILE *out) {
     if (!tools_dir || !in || !out) return -1;
     char *line = NULL; size_t cap = 0; long n;
-    while ((n = read_line(&line, &cap, in)) >= 0) {
+    for (;;) {
+        n = read_line(&line, &cap, in);
+        if (n == -1 || n == -2) break;
+        if (n == -3) { emit_error(out, NULL, -32700, "request line too long"); continue; }
         /* 去掉行尾换行 */
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
         if (n == 0) continue;
