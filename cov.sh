@@ -4,14 +4,22 @@ set -uo pipefail
 cd "$(dirname "$0")"
 THRESH=${1:-80}
 ENG="src/cap.c src/jcb_read.c src/jcb_decode.c src/jcb_vm.c src/jcb_asm.c src/jcb_verify.c src/jcb_disasm.c src/jinvia.c"
-SUITES="test_cap test_jcb test_decode test_vm test_asm test_edge test_limits test_memory test_bits test_fillcopy test_globals test_compare test_embed test_verify test_float"
-COV=build/cov; rm -rf "$COV"; mkdir -p "$COV/eng"
+# 只链接、不计入覆盖率的分支模块：MCP 服务器与 C 子集编译器本身不纳入引擎行覆盖门禁，
+# 但它们的测试会驱动引擎（DATA/TRAP/授权/预算）路径，必须参与链接。
+EXTRA="src/jcb_cc.c src/mcp.c"
+SUITES="test_cap test_jcb test_decode test_vm test_asm test_edge test_limits test_memory test_bits test_fillcopy test_globals test_compare test_embed test_verify test_float test_cc test_mcp test_security"
+COV=build/cov; rm -rf "$COV"; mkdir -p "$COV/eng" "$COV/extra"
 rm -f *.gcov
 for s in $ENG; do
   b=$(basename "$s" .c)
   gcc -O0 --coverage -Iinclude -c "$s" -o "$COV/eng/$b.o" || exit 1
 done
+for s in $EXTRA; do
+  b=$(basename "$s" .c)
+  gcc -O0 -Iinclude -c "$s" -o "$COV/extra/$b.o" || exit 1
+done
 ENGOBJS=""; for s in $ENG; do ENGOBJS="$ENGOBJS $COV/eng/$(basename "$s" .c).o"; done
+for s in $EXTRA; do ENGOBJS="$ENGOBJS $COV/extra/$(basename "$s" .c).o"; done
 for t in $SUITES; do
   gcc -O0 -Iinclude -c "tests/$t.c" -o "$COV/$t.o" 2>/dev/null || continue
   gcc --coverage $ENGOBJS "$COV/$t.o" -lm -o "$COV/bin_$t" 2>/dev/null || continue

@@ -114,6 +114,51 @@ int main(void){
         ck(jinvia_mem_write(rt, ms, str, 5) != 0, "mem_write OOB -> error", __LINE__);
         jinvia_free(rt);
     }
+
+    /* 预算/错误/静态区 API：NULL 防御 + VM 已建/未建两条路径 */
+    {
+        ck(jinvia_set_host_budget(NULL, 10) == JINVIA_ERR_NULL, "set_host_budget null", __LINE__);
+        ck(jinvia_set_time_budget(NULL, 10) == JINVIA_ERR_NULL, "set_time_budget null", __LINE__);
+        ck(jinvia_set_limits(NULL, 1, 1, 1) == JINVIA_ERR_NULL, "set_limits null", __LINE__);
+        ck(jinvia_last_error(NULL) != NULL, "last_error null", __LINE__);
+        ck(jinvia_mem_size(NULL) == 0, "mem_size null", __LINE__);
+        ck(jinvia_static_size(NULL) == 0, "static_size null", __LINE__);
+        ck(jinvia_mem_write(NULL, 0, "x", 1) == JINVIA_ERR_NOLOAD, "mem_write null", __LINE__);
+        ck(jinvia_host_count(NULL) == 0, "host_count null", __LINE__);
+        ck(jinvia_cap_name(NULL) == NULL, "cap_name null rt", __LINE__);
+        ck(jinvia_entry_nparams(NULL) == -1, "entry_nparams null", __LINE__);
+
+        JinviaRuntime *rt = jinvia_new();
+        /* 未 load：vm 为空，预算只写进 runtime */
+        ck(jinvia_set_host_budget(rt, 123) == JINVIA_OK, "set_host_budget pre-load", __LINE__);
+        ck(jinvia_set_time_budget(rt, 99) == JINVIA_OK, "set_time_budget pre-load", __LINE__);
+        ck(jinvia_set_limits(rt, 100000, 128, 16) == JINVIA_OK, "set_limits pre-load", __LINE__);
+        ck(jinvia_last_error(rt) != NULL && jinvia_last_error(rt)[0] == '\0', "last_error empty", __LINE__);
+        jinvia_free(rt);
+    }
+    {
+        /* 已 load：预算同时下发给 VM，调用仍正确 */
+        char conf[8192]; static unsigned char jcb[1<<20]; size_t cl,jl; FILE*f;
+        f=fopen("examples/sum-1-to-10/capability.conf","rb"); cl=fread(conf,1,sizeof(conf)-1,f); fclose(f); conf[cl]='\0';
+        f=fopen("examples/sum-1-to-10/main.jcb","rb"); jl=fread(jcb,1,sizeof(jcb),f); fclose(f);
+        JinviaRuntime*rt=jinvia_new();
+        ck(jinvia_load(rt,conf,jcb,jl)==JINVIA_OK,"budget load",__LINE__);
+        ck(jinvia_static_size(rt)==0, "static_size no data", __LINE__);
+        ck(jinvia_set_host_budget(rt, 1000) == JINVIA_OK, "set_host_budget post-load", __LINE__);
+        ck(jinvia_set_time_budget(rt, 2000) == JINVIA_OK, "set_time_budget post-load", __LINE__);
+        ck(jinvia_set_limits(rt, 100000, 256, 32) == JINVIA_OK, "set_limits post-load", __LINE__);
+        int64_t rr; ck(jinvia_call(rt,&rr)==J_OK && rr==55, "call after budget", __LINE__);
+        jinvia_free(rt);
+    }
+    /* VM 直接 API 的 NULL 防御（同一引擎覆盖门禁） */
+    {
+        j_vm_set_time_budget(NULL, 1);
+        j_vm_set_host_budget(NULL, 1);
+        ck(j_vm_last_error(NULL) == J_ERR_VM, "vm last_error null", __LINE__);
+        j_vm_free(NULL);
+        ck(j_vm_mem_size(NULL) == 0, "vm mem_size null", __LINE__);
+        ck(j_vm_mem_write(NULL, 0, "x", 1) != 0, "vm mem_write null", __LINE__);
+    }
     if(fails==0){printf("ALL TESTS PASSED\n");return 0;}
     printf("%d TEST(S) FAILED\n",fails);return 1;
 }

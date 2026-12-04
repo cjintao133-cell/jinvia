@@ -2,6 +2,7 @@
 /* 安全回归：把审查复现的 5 类问题固化成永久测试。 */
 #define _POSIX_C_SOURCE 200809L
 #include "jinvia/jcb.h"
+#include "jinvia/cap.h"
 #include "jinvia/jinvia.h"
 #include "jinvia/mcp.h"
 #include <stdio.h>
@@ -94,6 +95,10 @@ static void test_capability_binding(void) {
     jinvia_register_host(rt, "a", host_a, &ca);
     const char *bad = "name: t\nneeds: a\nentry: ../../etc/passwd\n";
     ck(load_src(rt, bad, src, &r) == J_ERR_FMT, "entry path traversal rejected", __LINE__);
+    const char *bad2 = "name: t\nneeds: a\nentry: sub/dir.jcb\n";
+    ck(load_src(rt, bad2, src, &r) == J_ERR_FMT, "entry with slash rejected", __LINE__);
+    const char *bad3 = "name: t\nneeds: a\nentry: .hidden.jcb\n";
+    ck(load_src(rt, bad3, src, &r) == J_ERR_FMT, "entry leading dot rejected", __LINE__);
     jinvia_free(rt);
 }
 

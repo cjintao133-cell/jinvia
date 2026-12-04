@@ -188,7 +188,7 @@ The WASM spec surface is huge to implement correctly; one person can't easily ma
 - ✅ **4 real bugs found by fuzzing and fixed**: duplicate-section leak, `INT64_MIN/-1` SIGFPE, unbounded `nparams` stack overflow, `addr+8` unsigned-overflow OOB read.
 - ✅ **Source-level portability**: char signedness matrix, `-Wcast-align=strict` / `-Wshadow` clean.
 - ✅ **Ships a minimal MCP stdio server** (tools/list + tools/call, default-deny).
-- ✅ **Coverage**: core runtime (VM/loader/verifier/assembler — the layer that executes untrusted bytecode) **80.7%** (CI gate ≥80%); whole tree incl. C compiler + MCP JSON layer **75.5%**.
+- ✅ **Coverage**: core runtime (VM/loader/verifier/assembler — the layer that executes untrusted bytecode) **81.9%** (CI gate ≥80%); whole tree incl. C compiler + MCP JSON layer **74.2%**.
 - ⚠️ **No external security audit**; C subset has no structs/dynamic allocation/float yet; MCP is stdio-only (no HTTP/resources/prompts yet).
 
 ## Directory

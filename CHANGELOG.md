@@ -21,6 +21,7 @@ All notable changes to this project are documented here. Format based on [Keep a
 
 ### Verified
 - C-GATE GREEN: 18 suites × (normal + ASan+UBSan + Valgrind) + CLI integration (incl. C tools end-to-end) + sandbox-showdown 7/7 + fuzz.
+- Coverage gate now also runs the C-compiler, MCP and security suites against instrumented engine objects; core line coverage 81.9% (gate ≥80%), whole tree 74.2%.
 
 ## [0.1.4] - 2026-11-25
 
